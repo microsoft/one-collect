@@ -357,6 +357,7 @@ impl Recorder {
             None => None,
         };
 
+        let parse_continue = continue_recording.clone();
         let parse_result = universal.parse_until(self.args.session_name(), move || {
             // Print the banner telling the user that recording has started.
             if print_banner.load(Ordering::SeqCst) {
@@ -367,7 +368,7 @@ impl Recorder {
             // Give progress callback.
             if parse_output.progress("") != 0 {
                 // Non-zero results in cancellation.
-                continue_recording.store(false, Ordering::SeqCst);
+                parse_continue.store(false, Ordering::SeqCst);
             }
 
             // Stop once the configured duration has elapsed.
@@ -375,18 +376,18 @@ impl Recorder {
                 if std::time::Instant::now() >= deadline {
                     info!("Stopping recording: duration limit reached");
                     parse_output.normal("Duration limit reached.");
-                    continue_recording.store(false, Ordering::SeqCst);
+                    parse_continue.store(false, Ordering::SeqCst);
                 }
             }
 
             // When a callback returns non-zero, this will flip.
             // The memory monitor thread (if any) also flips this when the
             // configured memory limit is exceeded.
-            !continue_recording.load(Ordering::SeqCst)
+            !parse_continue.load(Ordering::SeqCst)
         });
 
-        // Recording has stopped; continue_recording is now false, so the
-        // memory monitor thread (if any) will observe it and exit.
+        // Parsing can fail before the stop predicate clears the flag.
+        continue_recording.store(false, Ordering::SeqCst);
         if let Some(memory_monitor) = memory_monitor {
             let _ = memory_monitor.join();
         }
