@@ -1082,32 +1082,26 @@ impl TraceSession {
     pub(super) fn process(
         &self,
         parse: Box<dyn FnMut(&EVENT_RECORD)>) -> anyhow::Result<()> {
-        /* Create thin pointer */
-        let thin = Box::new(parse);
+        Self::process_with(
+            parse,
+            |context| Self::open_trace(&self.name, context),
+            |handle| unsafe { ProcessTrace(&handle, 1, std::ptr::null(), std::ptr::null()) },
+            |handle| unsafe { CloseTrace(handle); })
+    }
 
-        /* Create raw pointer */
-        let raw = Box::into_raw(thin);
+    fn process_with(
+        mut parse: Box<dyn FnMut(&EVENT_RECORD)>,
+        open: impl FnOnce(*mut std::ffi::c_void) -> anyhow::Result<u64>,
+        process: impl FnOnce(u64) -> u32,
+        close: impl FnOnce(u64)) -> anyhow::Result<()> {
+        // ETW borrows the local Box through synchronous processing and trace closure.
+        let context = std::ptr::from_mut(&mut parse).cast();
+        let handle = open(context)?;
+        let result = process(handle);
+        close(handle);
 
-        /* Use raw pointer with ETW */
-        let context = raw as *mut std::ffi::c_void;
-
-        let handle = Self::open_trace(
-            &self.name,
-            context)?;
-
-        unsafe {
-            /* Process traces */
-            let result = ProcessTrace(
-                &handle,
-                1,
-                std::ptr::null(),
-                std::ptr::null());
-
-            CloseTrace(handle);
-
-            if result != 0 {
-                anyhow::bail!("ProcessTrace failed with {}", GetLastError());
-            }
+        if result != 0 {
+            anyhow::bail!("ProcessTrace failed with {}", result);
         }
 
         Ok(())
@@ -1283,6 +1277,25 @@ impl Drop for TraceSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_trace_error_releases_the_callback_after_close() {
+        use std::{cell::Cell, rc::Rc};
+        use windows_sys::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
+
+        let state = Rc::new(Cell::new(false));
+        let captured = Rc::clone(&state);
+        let refs_at_close = Cell::new(0);
+        let error = TraceSession::process_with(
+            Box::new(move |_| captured.set(true)),
+            |_| Ok(1),
+            |_| ERROR_WMI_INSTANCE_NOT_FOUND,
+            |_| refs_at_close.set(Rc::strong_count(&state))).unwrap_err();
+
+        assert_eq!(refs_at_close.get(), 2);
+        assert_eq!(Rc::strong_count(&state), 1);
+        assert_eq!(error.to_string(), format!("ProcessTrace failed with {ERROR_WMI_INSTANCE_NOT_FOUND}"));
+    }
 
     #[test]
     fn no_filtering_preserves_explicit_provider_properties() {
