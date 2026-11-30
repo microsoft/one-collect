@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use std::cmp::Ordering;
+use std::cell::OnceCell;
 
 use tracing::{info, trace};
 
@@ -284,6 +285,7 @@ impl ExportMapping {
 
 pub struct ExportMappingLookup {
     lookup: Writable<AddressLookup>,
+    timed_lookup: OnceCell<Option<TimedAddressLookup>>,
     mappings: Vec<ExportMapping>,
     min_lookup: usize,
 }
@@ -292,6 +294,7 @@ impl Default for ExportMappingLookup {
     fn default() -> Self {
         Self {
             lookup: Writable::new(AddressLookup::default()),
+            timed_lookup: OnceCell::new(),
             mappings: Vec::new(),
             min_lookup: 16,
         }
@@ -302,6 +305,7 @@ impl Clone for ExportMappingLookup {
     fn clone(&self) -> Self {
         Self {
             lookup: Writable::new(AddressLookup::default()),
+            timed_lookup: OnceCell::new(),
             mappings: self.mappings.clone(),
             min_lookup: self.min_lookup,
         }
@@ -318,8 +322,13 @@ impl ExportMappingLookup {
     pub fn mappings_mut(&mut self) -> &mut Vec<ExportMapping> {
         /* Mutations must clear lookup */
         self.lookup.borrow_mut().clear();
+        self.invalidate_timed_lookup();
 
         &mut self.mappings
+    }
+
+    pub(crate) fn invalidate_timed_lookup(&mut self) {
+        self.timed_lookup = OnceCell::new();
     }
 
     pub fn sort_mappings_by_time(&mut self) {
@@ -381,6 +390,57 @@ impl ExportMappingLookup {
         address: u64,
         time: Option<u64>) -> Option<usize> {
         self.find_index_where(address, time, |_| true)
+    }
+
+    pub(crate) fn find_index_where_timed(
+        &self,
+        address: u64,
+        time: u64,
+        mut full_unload: impl FnMut(&ExportMapping) -> Option<u64>,
+        mut include: impl FnMut(&ExportMapping) -> bool) -> Option<usize> {
+        let lookup = self.timed_lookup.get_or_init(|| {
+            let mut unloaded = 0;
+            let intervals = self.mappings.iter().enumerate().map(|(index, mapping)| {
+                let unload = full_unload(mapping);
+                unloaded += usize::from(unload.is_some());
+                TimedAddressInterval {
+                    start: mapping.start(),
+                    end: mapping.end(),
+                    load: mapping.time(),
+                    unload,
+                    index,
+                }
+            }).collect();
+            if unloaded >= self.min_lookup {
+                Some(TimedAddressLookup::new(intervals))
+            } else {
+                None
+            }
+        });
+        let Some(lookup) = lookup else {
+            return self.find_index_where(address, Some(time), include);
+        };
+        let mut best: Option<usize> = None;
+        let mut tied = false;
+        lookup.visit(address, time, |index| {
+            let candidate = &self.mappings[index];
+            if include(candidate) {
+                match best {
+                    None => best = Some(index),
+                    Some(old) if Self::is_better(candidate, &self.mappings[old]) => {
+                        best = Some(index);
+                        tied = false;
+                    },
+                    Some(old) if !Self::is_better(&self.mappings[old], candidate) => tied = true,
+                    _ => {},
+                }
+            }
+        });
+        if tied {
+            self.find_index_where(address, Some(time), include)
+        } else {
+            best
+        }
     }
 
     pub fn find_index_where(

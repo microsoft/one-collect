@@ -138,11 +138,148 @@ impl AddressLookup {
     }
 }
 
+pub(crate) struct TimedAddressInterval {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) load: u64,
+    pub(crate) unload: Option<u64>,
+    pub(crate) index: usize,
+}
+
+// A load-time tree prunes subtrees by address and full-unload time.
+// The caller still checks partial unloads on each remaining mapping.
+pub(crate) struct TimedAddressLookup {
+    nodes: Vec<TimedAddressNode>,
+}
+
+struct TimedAddressNode {
+    interval: TimedAddressInterval,
+    min_start: u64,
+    max_end: u64,
+    min_load: u64,
+    max_unload: Option<u64>,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+impl TimedAddressLookup {
+    pub(crate) fn new(mut intervals: Vec<TimedAddressInterval>) -> Self {
+        intervals.sort_unstable_by_key(|interval| (interval.load, interval.index));
+        let mut lookup = Self { nodes: Vec::with_capacity(intervals.len()) };
+        lookup.build_node(&intervals);
+        lookup
+    }
+
+    fn build_node(&mut self, intervals: &[TimedAddressInterval]) -> Option<usize> {
+        if intervals.is_empty() {
+            return None;
+        }
+        let middle = intervals.len() / 2;
+        let interval = &intervals[middle];
+        let index = self.nodes.len();
+        self.nodes.push(TimedAddressNode {
+            interval: TimedAddressInterval {
+                start: interval.start,
+                end: interval.end,
+                load: interval.load,
+                unload: interval.unload,
+                index: interval.index,
+            },
+            min_start: interval.start,
+            max_end: interval.end,
+            min_load: intervals[0].load,
+            max_unload: interval.unload,
+            left: None,
+            right: None,
+        });
+        let left = self.build_node(&intervals[..middle]);
+        let right = self.build_node(&intervals[middle + 1..]);
+        for child in [left, right].into_iter().flatten() {
+            let min_start = self.nodes[child].min_start;
+            let max_end = self.nodes[child].max_end;
+            let max_unload = self.nodes[child].max_unload;
+            let node = &mut self.nodes[index];
+            node.min_start = node.min_start.min(min_start);
+            node.max_end = node.max_end.max(max_end);
+            node.max_unload = match (node.max_unload, max_unload) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
+        }
+        self.nodes[index].left = left;
+        self.nodes[index].right = right;
+        Some(index)
+    }
+
+    pub(crate) fn visit(&self, address: u64, time: u64, mut visit: impl FnMut(usize)) {
+        if !self.nodes.is_empty() {
+            self.visit_node(0, address, time, &mut visit);
+        }
+    }
+
+    fn visit_node(&self, index: usize, address: u64, time: u64, visit: &mut impl FnMut(usize)) {
+        let node = &self.nodes[index];
+        if address < node.min_start || address > node.max_end || time < node.min_load ||
+            node.max_unload.is_some_and(|unload| unload <= time) {
+            return;
+        }
+        let interval = &node.interval;
+        let live = match interval.unload {
+            Some(unload) => time < unload,
+            None => true,
+        };
+        if interval.start <= address && address <= interval.end && interval.load <= time &&
+            live {
+            visit(interval.index);
+        }
+        if let Some(left) = node.left {
+            self.visit_node(left, address, time, visit);
+        }
+        if let Some(right) = node.right {
+            self.visit_node(right, address, time, visit);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::mappings::{ExportMapping, ExportMappingLookup};
     use crate::ruwind::UnwindType;
+
+    #[test]
+    fn timed_lookup_excludes_expired_generations_and_preserves_open_ranges() {
+        let mut intervals = vec![TimedAddressInterval {
+            start: 0, end: u64::MAX, load: 0, unload: None, index: 0,
+        }];
+        for index in 1..=5000 {
+            intervals.push(TimedAddressInterval {
+                start: 100, end: 199, load: index as u64 * 2,
+                unload: Some(index as u64 * 2 + 1), index,
+            });
+        }
+        intervals.push(TimedAddressInterval {
+            start: u64::MAX, end: u64::MAX, load: u64::MAX - 1,
+            unload: Some(u64::MAX), index: 5001,
+        });
+        let lookup = TimedAddressLookup::new(intervals);
+        for index in [1, 500, 5000] {
+            let mut candidates = Vec::new();
+            lookup.visit(150, index as u64 * 2, |i| candidates.push(i));
+            candidates.sort_unstable();
+            assert_eq!(vec![0, index], candidates);
+            candidates.clear();
+            lookup.visit(150, index as u64 * 2 + 1, |i| candidates.push(i));
+            assert_eq!(vec![0], candidates);
+        }
+        let mut candidates = Vec::new();
+        lookup.visit(u64::MAX, u64::MAX - 1, |i| candidates.push(i));
+        candidates.sort_unstable();
+        assert_eq!(vec![0, 5001], candidates);
+        candidates.clear();
+        lookup.visit(u64::MAX, u64::MAX, |i| candidates.push(i));
+        assert_eq!(vec![0], candidates);
+    }
 
     #[test]
     fn reused_ranges_store_each_interval_once() {

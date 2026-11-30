@@ -2275,8 +2275,8 @@ fn finish_bpf_snapshot_batch(
 
 /*
  * Enumerates loaded BPF programs and returns the extent and name of each JIT
- * compiled function. This requires CAP_SYS_ADMIN; on failure what was found
- * so far is returned. Cancellation discards all results.
+ * compiled function. This requires CAP_SYS_ADMIN; on failure or cancellation,
+ * completed batches are returned and any incomplete batch is discarded.
  */
 #[cfg(target_os = "linux")]
 fn loaded_bpf_functions(cancelled: &AtomicBool) -> Option<Vec<LoadedBpfFunction>> {
@@ -2382,16 +2382,13 @@ fn loaded_bpf_functions_with(
         Some(())
     }
 
-    if cancelled.load(Ordering::Relaxed) {
-        return None;
-    }
     let mut functions = Vec::new();
     let mut batch = Vec::new();
     let mut id = 0u32;
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            return None;
+            return Some(functions);
         }
         let mut next = NextIdAttr { start_id: id, ..Default::default() };
 
@@ -2409,7 +2406,7 @@ fn loaded_bpf_functions_with(
         }
 
         if cancelled.load(Ordering::Relaxed) {
-            return None;
+            return Some(functions);
         }
         id = next.next_id;
 
@@ -2418,7 +2415,9 @@ fn loaded_bpf_functions_with(
         if fd < 0 &&
             matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) &&
             !batch.is_empty() {
-            finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled)?;
+            if finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled).is_none() {
+                return Some(functions);
+            }
             fd = bpf(&mut syscall, BPF_PROG_GET_FD_BY_ID, &mut by_id);
         }
         if fd < 0 &&
@@ -2445,13 +2444,13 @@ fn loaded_bpf_functions_with(
 
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         if cancelled.load(Ordering::Relaxed) {
-            return None;
+            return Some(functions);
         }
         let mut info = [0u8; INFO_LEN];
 
         if get_info(&mut syscall, fd.as_raw_fd(), &mut info) {
             if cancelled.load(Ordering::Relaxed) {
-                return None;
+                return Some(functions);
             }
             let count = u32_at(&info, INFO_NR_JITED_KSYMS)
                 .min(u32_at(&info, INFO_NR_JITED_FUNC_LENS)) as usize;
@@ -2487,7 +2486,7 @@ fn loaded_bpf_functions_with(
                     let mut program_functions = Vec::new();
                     for (index, (start, len)) in ksyms.iter().zip(lens.iter()).enumerate() {
                         if cancelled.load(Ordering::Relaxed) {
-                            return None;
+                            return Some(functions);
                         }
                         if *start == 0 || *len == 0 {
                             continue;
@@ -2513,8 +2512,9 @@ fn loaded_bpf_functions_with(
 
                     if !program_functions.is_empty() {
                         batch.push(PinnedBpfProgram { _fd: fd, functions: program_functions });
-                        if batch.len() == BATCH_SIZE {
-                            finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled)?;
+                        if batch.len() == BATCH_SIZE &&
+                            finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled).is_none() {
+                            return Some(functions);
                         }
                     }
                 } else {
@@ -2528,7 +2528,7 @@ fn loaded_bpf_functions_with(
         }
     }
 
-    finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled)?;
+    let _ = finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled);
     Some(functions)
 }
 
@@ -2541,22 +2541,16 @@ fn loaded_bpf_functions_with(
 fn snapshot_bpf_programs(
     machine: &mut ExportMachine,
     functions: Vec<LoadedBpfFunction>,
-    completed_before_stop: bool,
+    stop_time: u64,
     system_wide_ksymbols: bool) {
     if !system_wide_ksymbols {
         warn!("BPF snapshot discarded because system-wide kernel symbol lifecycle \
             collection was unavailable");
         return;
     }
-    if !completed_before_stop {
-        warn!("BPF snapshot did not complete before recording stopped; discarding it \
-            to avoid attributing programs observed after the recording");
-        return;
-    }
-
     debug!("Snapshot of loaded BPF programs: functions={}", functions.len());
 
-    for function in functions {
+    for function in functions.into_iter().filter(|function| function.time <= stop_time) {
         machine.add_kernel_dynamic_snapshot_with_name_certainty(
             function.time,
             function.start,
@@ -2628,6 +2622,8 @@ impl UniversalExporterOSHooks for UniversalExporter {
                 /* Capture environment while perf rings are being consumed. */
                 let env_handle = session.spawn_capture_environment();
                 let result = session.parse_until(until);
+                // The worker can finish a batch after recording stops.
+                let snapshot_stop_time = ExportMachine::qpc_time();
                 let snapshot_completed = snapshot.as_ref().is_some_and(|handle| handle.is_finished());
                 cancellation.0.store(true, Ordering::Relaxed);
                 result?;
@@ -2645,8 +2641,12 @@ impl UniversalExporterOSHooks for UniversalExporter {
                         anyhow::anyhow!("BPF snapshot thread panicked")
                     })?;
                     if let Some(functions) = functions {
+                        if !snapshot_completed {
+                            warn!("BPF snapshot did not complete before recording stopped; \
+                                using completed batches observed before the stop");
+                        }
                         snapshot_bpf_programs(
-                            &mut exporter.borrow_mut(), functions, snapshot_completed, system_wide_ksymbols);
+                            &mut exporter.borrow_mut(), functions, snapshot_stop_time, system_wide_ksymbols);
                     } else {
                         warn!("BPF snapshot did not complete before recording stopped; discarding it");
                     }
@@ -2845,16 +2845,27 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_snapshot_is_discarded_after_shutdown() {
+    fn snapshot_keeps_only_observations_before_stop() {
         let mut machine = kernel_test_machine();
-        let functions = vec![LoadedBpfFunction {
-            time: 3 * SEC, start: BPF_X, len: 64, name: "replacement".to_string(),
-            name_is_exact: true,
-            tag_is_known: true,
-        }];
-        snapshot_bpf_programs(&mut machine, functions, false, true);
+        let functions = vec![
+            LoadedBpfFunction {
+                time: 2 * SEC, start: BPF_X, len: 64, name: "before".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            },
+            LoadedBpfFunction {
+                time: 4 * SEC, start: BPF_X + 128, len: 64, name: "after".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            },
+            LoadedBpfFunction {
+                time: 3 * SEC, start: BPF_X + 256, len: 64, name: "at_stop".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            },
+        ];
+        snapshot_bpf_programs(&mut machine, functions, 3 * SEC, true);
         machine.kernel_dynamic_symbols.apply_snapshots();
-        assert!(machine.kernel_dynamic_symbols().is_empty());
+        assert!(machine.kernel_dynamic_symbols().find(BPF_X, 2 * SEC).is_some());
+        assert!(machine.kernel_dynamic_symbols().find(BPF_X + 128, 4 * SEC).is_none());
+        assert!(machine.kernel_dynamic_symbols().find(BPF_X + 256, 3 * SEC).is_some());
     }
 
     #[test]
@@ -2906,7 +2917,7 @@ mod tests {
             }
             0
         }, None);
-        assert!(result.is_none());
+        assert_eq!(32, result.unwrap().len());
         assert_eq!(34, next_count);
         assert_eq!(66, info_count);
         assert_eq!(0, observers[32].read(&mut [0]).unwrap());
@@ -3002,7 +3013,7 @@ mod tests {
             time: 3 * SEC, start: BPF_X, len: 64,
             name: "bpf_prog_replacement".to_string(),
             name_is_exact: true, tag_is_known: true,
-        }], true, false);
+        }], u64::MAX, false);
         add_kernel_sample(&mut machine, 10, SEC, &[BPF_X]);
         add_kernel_sample(&mut machine, 10, 4 * SEC, &[BPF_X]);
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![
@@ -3070,7 +3081,7 @@ mod tests {
         let expected = format!("[bpf] {}", new);
         add_bpf(&mut machine, SEC, BPF_X, 64, false, &expected);
         add_bpf(&mut machine, 4 * SEC, BPF_X, 64, true, &expected);
-        snapshot_bpf_programs(&mut machine, functions, true, true);
+        snapshot_bpf_programs(&mut machine, functions, u64::MAX, true);
         add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
         add_kernel_sample(&mut machine, 10, 5 * SEC, &[BPF_X]);
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
@@ -3087,7 +3098,7 @@ mod tests {
             time: 3 * SEC, start: BPF_X, len: 64, name: "replacement".to_string(),
             name_is_exact: true,
             tag_is_known: true,
-        }], true, true);
+        }], u64::MAX, true);
         machine.kernel_dynamic_symbols.apply_snapshots();
         assert_eq!(None, machine.kernel_dynamic_symbols().find(BPF_X, SEC));
         assert_eq!(2 * SEC, machine.kernel_dynamic_symbols().find(BPF_X, 3 * SEC).unwrap().load_time());
@@ -3105,7 +3116,7 @@ mod tests {
             name: "bpf_prog_1234567890abcdef_program".to_string(),
             name_is_exact: false,
             tag_is_known: true,
-        }], true, true);
+        }], u64::MAX, true);
         add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
         add_kernel_sample(&mut machine, 10, 5 * SEC, &[BPF_X]);
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
@@ -3123,7 +3134,7 @@ mod tests {
             name: "bpf_prog_fedcba0987654321_new".to_string(),
             name_is_exact: false,
             tag_is_known: true,
-        }], true, true);
+        }], u64::MAX, true);
         add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
         assert_eq!(
@@ -3142,7 +3153,7 @@ mod tests {
             name: "bpf_prog_fedcba0987654321_program".to_string(),
             name_is_exact: false,
             tag_is_known: false,
-        }], true, true);
+        }], u64::MAX, true);
         add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
         add_kernel_sample(&mut machine, 10, 5 * SEC, &[BPF_X]);
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));

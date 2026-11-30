@@ -737,7 +737,7 @@ impl ExportProcess {
         ip: u64,
         time: Option<u64>) -> Option<&ExportMapping> {
         let time = time.unwrap_or(u64::MAX);
-        let index = self.mappings.find_index_where(ip, Some(time), |mapping| {
+        let is_live = |mapping: &ExportMapping| {
             !self.mapping_unloads_by_id.get(&mapping.id()).is_some_and(|unloads| {
                 unloads.iter().any(|unload| {
                     unload.start() <= ip &&
@@ -745,7 +745,20 @@ impl ExportProcess {
                     unload.time() <= time
                 })
             })
-        })?;
+        };
+        let index = if self.mapping_unloads.is_empty() {
+            self.mappings.find_index_where(ip, Some(time), is_live)
+        } else {
+            self.mappings.find_index_where_timed(ip, time, |mapping| {
+                self.mapping_unloads_by_id.get(&mapping.id()).and_then(|unloads| {
+                    unloads.iter()
+                        .filter(|unload| unload.start() <= mapping.start() &&
+                            unload.end() >= mapping.end())
+                        .map(|unload| unload.time())
+                        .min()
+                })
+            }, is_live)
+        }?;
 
         self.mappings.mappings().get(index)
     }
@@ -763,6 +776,7 @@ impl ExportProcess {
     pub fn add_mapping_unload(
         &mut self,
         unload: ExportMappingUnload) {
+        self.mappings.invalidate_timed_lookup();
         self.mapping_unloads_by_id.entry(unload.id()).or_default().push(unload);
         self.mapping_unloads.push(unload);
     }
@@ -1312,6 +1326,51 @@ mod tests {
         let fork = proc.fork(2);
         assert_eq!(1, fork.find_mapping(50, Some(20)).unwrap().id());
         assert_eq!(2, fork.find_mapping(50, Some(19)).unwrap().id());
+    }
+
+    #[test]
+    fn timed_mapping_index_matches_address_lookup_and_tracks_mutations() {
+        let mut proc = ExportProcess::new(1);
+        proc.add_mapping(new_mapping(0, 0, 999, 0));
+        for id in 1..=64 {
+            let load = id as u64 * 2;
+            proc.add_mapping(new_mapping(load, 100, 199, id));
+            proc.add_mapping_unload(ExportMappingUnload::new(load + 1, id, 100, 199));
+        }
+        proc.add_mapping(new_mapping(40, 120, 180, 100));
+        proc.add_mapping_unload(ExportMappingUnload::new(50, 100, 135, 150));
+        proc.add_mapping(new_mapping(u64::MAX - 2, u64::MAX - 1, u64::MAX, 101));
+        proc.add_mapping_unload(ExportMappingUnload::new(u64::MAX, 101, u64::MAX - 1, u64::MAX));
+
+        for ip in [0, 99, 100, 119, 120, 134, 135, 150, 151, 180, 181, 199, 200, 999, 1000, u64::MAX] {
+            for time in [Some(0), Some(39), Some(40), Some(49), Some(50), Some(51),
+                Some(127), Some(128), Some(u64::MAX - 1), None] {
+                let at = time.unwrap_or(u64::MAX);
+                let expected = proc.mappings.find_index_where(ip, Some(at), |mapping| {
+                    !proc.mapping_unloads_by_id.get(&mapping.id()).is_some_and(|unloads| {
+                        unloads.iter().any(|unload| unload.start() <= ip &&
+                            ip <= unload.end() && unload.time() <= at)
+                    })
+                }).map(|index| proc.mappings()[index].id());
+                assert_eq!(expected, proc.find_mapping(ip, time).map(|mapping| mapping.id()),
+                    "ip={ip}, time={time:?}");
+            }
+        }
+
+        assert_eq!(100, proc.find_mapping(175, Some(140)).unwrap().id());
+        proc.add_mapping_unload(ExportMappingUnload::new(130, 100, 120, 180));
+        assert_eq!(0, proc.find_mapping(175, Some(140)).unwrap().id());
+        proc.add_mapping(new_mapping(150, 175, 175, 102));
+        assert_eq!(102, proc.find_mapping(175, Some(160)).unwrap().id());
+        proc.sort_mappings_by_time();
+        assert_eq!(102, proc.find_mapping(175, Some(160)).unwrap().id());
+        assert_eq!(102, proc.fork(2).find_mapping(175, Some(160)).unwrap().id());
+
+        proc.add_mapping(new_mapping(170, 170, 180, 200));
+        proc.add_mapping(new_mapping(170, 171, 181, 200));
+        let expected = proc.mappings.find_index_where(175, Some(170), |_| true).unwrap();
+        assert_eq!(proc.mappings()[expected].start(),
+            proc.find_mapping(175, Some(170)).unwrap().start());
     }
 
     #[test]
