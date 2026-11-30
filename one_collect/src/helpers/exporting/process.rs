@@ -515,6 +515,7 @@ impl<'a> ExportProcessReplay<'a> {
 
         if self.mapping_event().is_some() {
             return at_time(self.process.mappings().get(self.mapping_index + 1).map(|m| m.time())) ||
+                at_time(self.try_get_mapping_unload().map(|unload| unload.time())) ||
                 at_time(self.try_get_sample().map(|s| s.time()));
         }
 
@@ -527,12 +528,22 @@ impl<'a> ExportProcessReplay<'a> {
 
     pub fn mapping_unload_event(&self) -> Option<&'a ExportMappingUnload> {
         if let Some(unload) = self.try_get_mapping_unload() {
-            if unload.time() == self.current_time {
+            if unload.time() == self.current_time &&
+               !self.same_time_load_pending(unload.id()) {
                 return Some(unload);
             }
         }
 
         None
+    }
+
+    fn same_time_load_pending(
+        &self,
+        id: usize) -> bool {
+        self.process.mappings()[self.mapping_index.min(self.process.mappings().len())..]
+            .iter()
+            .take_while(|mapping| mapping.time() == self.current_time)
+            .any(|mapping| mapping.id() == id)
     }
 
     pub fn mapping_event(&self) -> Option<&'a ExportMapping> {
@@ -569,15 +580,19 @@ impl<'a> ExportProcessReplay<'a> {
         }
 
         /* Advance index by time */
-        if self.sample_event().is_some() {
+        let sample = self.sample_event().is_some();
+        let mapping = self.mapping_event().is_some();
+        let unload = self.mapping_unload_event().is_some();
+
+        if sample {
             self.sample_index += 1;
         }
 
-        if self.mapping_event().is_some() {
+        if mapping {
             self.mapping_index += 1;
         }
 
-        if self.mapping_unload_event().is_some() {
+        if unload {
             self.mapping_unload_index += 1;
         }
 
@@ -914,7 +929,19 @@ impl ExportProcess {
     }
 
     pub fn sort_mapping_unloads_by_time(&mut self) {
-        self.mapping_unloads.sort_by_key(|unload| unload.time());
+        /*
+         * At equal times, unloads of prior mappings replay before loads,
+         * but an unload of a mapping loaded at that same time must follow
+         * its load, so order those last.
+         */
+        let loads: std::collections::HashSet<(usize, u64)> = self.mappings()
+            .iter()
+            .map(|mapping| (mapping.id(), mapping.time()))
+            .collect();
+
+        self.mapping_unloads.sort_by_key(|unload| {
+            (unload.time(), loads.contains(&(unload.id(), unload.time())))
+        });
     }
 
     pub fn pid(&self) -> u32 { self.pid }
@@ -1389,6 +1416,40 @@ mod tests {
                 (false, false, true, false, false),
                 (false, false, false, true, true),
             ],
+            steps);
+    }
+
+    #[test]
+    fn replay_orders_same_time_load_before_its_unload() {
+        let mut proc = ExportProcess::new(1);
+
+        /* Prior mapping 1 unloads at 10 and is replaced by mapping 2. */
+        proc.add_mapping(new_mapping(5, 10, 19, 1));
+        /* Mapping 3 loads and unloads at 10; its unload is added first. */
+        proc.add_mapping_unload(ExportMappingUnload::new(10, 3, 30, 39));
+        proc.add_mapping_unload(ExportMappingUnload::new(10, 1, 10, 19));
+        proc.add_mapping(new_mapping(10, 30, 39, 3));
+        proc.add_mapping(new_mapping(10, 10, 19, 2));
+        proc.sort_mappings_by_time();
+        proc.sort_mapping_unloads_by_time();
+
+        let mut replay = proc.to_replay();
+        let mut steps = Vec::new();
+
+        while !replay.done() {
+            if replay.time() == 10 {
+                if let Some(unload) = replay.mapping_unload_event() {
+                    steps.push(("unload", unload.id()));
+                } else if let Some(mapping) = replay.mapping_event() {
+                    steps.push(("load", mapping.id()));
+                }
+            }
+
+            replay.advance();
+        }
+
+        assert_eq!(
+            vec![("unload", 1), ("load", 3), ("unload", 3), ("load", 2)],
             steps);
     }
 
