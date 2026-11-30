@@ -486,15 +486,16 @@ fn continue_after(stack: &mut Vec<Elem>, elem: Elem, is_empty: bool) {
 /// Builds a schema-stable [`EventFormat`] for an event definition, using the
 /// same offset conventions as the TDH property walker: absolute offsets until
 /// the first variable-length field, then `0` (resolved lazily by the
-/// framework's skip chain).
+/// framework's skip chain).  Like unsupported TDH arrays, an `Unsupported`
+/// field and every field after it get zero-sized `Static` slots that expose
+/// no data.
 pub(crate) fn build_format(fields: &[FieldDef], is_32bit: bool) -> EventFormat {
     let mut format = EventFormat::new();
     let mut running_offset = 0usize;
     let mut seen_variable = false;
+    let mut seen_unsupported = false;
 
     for field in fields {
-        let offset = if seen_variable { 0 } else { running_offset };
-
         let (type_name, location, size) = match field.kind {
             FieldKind::InType(in_type) => intype_to_field_info(in_type, is_32bit),
             FieldKind::Blob32 => ("binary", LocationType::StaticLenPrefix32Array, 0),
@@ -502,8 +503,22 @@ pub(crate) fn build_format(fields: &[FieldDef], is_32bit: bool) -> EventFormat {
             FieldKind::Unsupported => ("unsupported", LocationType::Static, 0),
         };
 
+        if seen_unsupported {
+            // Direct field readers bypass the skip chain, so the unknown
+            // offset must also come with an unreadable location and size.
+            format.add_field(EventField::new(
+                field.name.clone(), type_name.to_string(), LocationType::Static, 0, 0));
+            continue;
+        }
+
+        let offset = if seen_variable { 0 } else { running_offset };
+
         format.add_field(EventField::new(
             field.name.clone(), type_name.to_string(), location, offset, size));
+
+        if field.kind == FieldKind::Unsupported {
+            seen_unsupported = true;
+        }
 
         if size == 0 {
             seen_variable = true;

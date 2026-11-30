@@ -2776,6 +2776,40 @@ mod tests {
         assert_eq!(event.provider_name, Some("OneCollect-Test-InbandManifest"));
     }
 
+    /// In-band schemas follow the TDH unsupported-array policy: the prefix
+    /// stays readable, and the placeholder plus every trailing field expose
+    /// no bytes.
+    #[test]
+    fn inband_unsupported_field_makes_suffix_unresolvable() {
+        use super::super::eventsource::manifest::{build_format, FieldDef, FieldKind};
+
+        let field = |name: &str, kind: FieldKind| FieldDef { name: name.to_string(), kind };
+
+        let format = build_format(&[
+            field("a", FieldKind::InType(TDH_INTYPE_UINT32)),
+            field("b", FieldKind::InType(TDH_INTYPE_UINT32)),
+            field("arr", FieldKind::Unsupported),
+            field("after", FieldKind::InType(TDH_INTYPE_UINT32)),
+            field("blob", FieldKind::Blob32),
+            field("text", FieldKind::InType(TDH_INTYPE_UNICODESTRING)),
+        ], false);
+        let mut data: Vec<u8> = [0x1122_3344u32, 0x5566_7788, 0xAAAA_AAAA, 0xBBBB_BBBB, 0xDEAD_BEEF, 2]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        data.extend_from_slice(&[0xCC, 0xDD]);
+        data.extend("wide\0".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_unresolvable_suffix(&format, &data, &[&data[0..4], &data[4..8]]);
+
+        let format = build_format(&[
+            field("s", FieldKind::InType(TDH_INTYPE_ANSISTRING)),
+            field("arr", FieldKind::Unsupported),
+            field("after", FieldKind::InType(TDH_INTYPE_UINT32)),
+        ], false);
+        let mut data = b"prefix\0".to_vec();
+        data.extend([0x4141_4141u32, 0x4242_4242, 0xDEAD_BEEF]
+            .into_iter().flat_map(u32::to_le_bytes));
+        assert_unresolvable_suffix(&format, &data, &[b"prefix"]);
+    }
+
     #[test]
     fn events_before_manifest_and_undefined_ids_fall_through() {
         let mut decoder = TdhDecoder::new();
