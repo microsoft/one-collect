@@ -929,6 +929,10 @@ impl ExportProcess {
     }
 
     pub fn sort_mapping_unloads_by_time(&mut self) {
+        if self.mapping_unloads.is_empty() {
+            return;
+        }
+
         /*
          * At equal times, unloads of prior mappings replay before loads,
          * but an unload of a mapping loaded at that same time must follow

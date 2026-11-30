@@ -605,12 +605,6 @@ impl RingBufBuilder<Kernel> {
 
         Some(CommonRingBuf::new(attributes))
     }
-
-    pub(crate) fn task_ksymbol_only(&self) -> Option<CommonRingBuf> {
-        let mut attributes = *self.ksymbol_only()?.attributes;
-        attributes.flags |= self.attributes.flags & FLAG_INHERIT;
-        Some(CommonRingBuf::new(attributes))
-    }
 }
 
 #[repr(C)]
@@ -1484,7 +1478,6 @@ mod tests {
         let kernel = kernel.with_ksymbol_records();
         let full = kernel.build();
         let ksymbols = kernel.ksymbol_only().unwrap();
-        let task = kernel.task_ksymbol_only().unwrap();
         let without = kernel.build_without_ksymbol_records();
 
         let records = FLAG_MMAP | FLAG_MMAP2 | FLAG_MMAP_DATA |
@@ -1494,8 +1487,6 @@ mod tests {
         assert_ne!(0, ksymbols.attributes.flags & FLAG_KSYMBOL);
         assert_eq!(0, without.attributes.flags & FLAG_KSYMBOL);
         assert_eq!(0, ksymbols.attributes.flags & FLAG_INHERIT);
-        assert_eq!(full.attributes.flags & FLAG_INHERIT, task.attributes.flags & FLAG_INHERIT);
-        assert_ne!(0, task.attributes.flags & FLAG_KSYMBOL);
         assert_eq!(full.attributes.sample_type, ksymbols.attributes.sample_type);
         assert_eq!(full.attributes.clockid, ksymbols.attributes.clockid);
         assert_eq!(

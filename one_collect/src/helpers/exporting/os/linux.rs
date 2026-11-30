@@ -1288,18 +1288,16 @@ impl OSExportMachine {
             let flags = fmt.get_u16(flags, data)?;
             let unregister = flags & crate::perf_event::abi::PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER != 0;
 
-            /*
-             * Match the "<module> <name>" format KernelSymbolReader uses
-             * for these symbols in /proc/kallsyms.
-             */
-            let name = format!("[bpf] {}", fmt.get_str(name, data)?);
+            let kind = KernelDynamicSymbolKind::from_ksym_type(
+                fmt.get_u16(ksym_type, data)?);
+            let raw_name = fmt.get_str(name, data)?;
+            let name = format!("{} {}", kernel_dynamic_module(kind, raw_name), raw_name);
 
             event_machine.borrow_mut().queue_kernel_dynamic_symbol(
                 time_field.get_u64(full_data)?,
                 fmt.get_u64(addr, data)?,
                 fmt.get_u32(len, data)? as u64,
-                KernelDynamicSymbolKind::from_ksym_type(
-                    fmt.get_u16(ksym_type, data)?),
+                kind,
                 unregister,
                 &name);
 
@@ -1522,6 +1520,15 @@ impl ModuleAccessor for ExportDevNodeLookup {
         &self,
         key: &ExportDevNode) -> Option<File> {
         self.open(key)
+    }
+}
+
+fn kernel_dynamic_module(kind: KernelDynamicSymbolKind, name: &str) -> &'static str {
+    match kind {
+        KernelDynamicSymbolKind::Bpf => "[bpf]",
+        KernelDynamicSymbolKind::OutOfLine
+            if name.starts_with("bpf_trampoline_") || name.starts_with("bpf_dispatcher_") => "[bpf]",
+        _ => "[kernel]",
     }
 }
 
@@ -1763,6 +1770,7 @@ impl ExportMachineOSHooks for ExportMachine {
 
         let vmlinux_id = self.strings.to_id("vmlinux");
         let bpf_id = self.strings.to_id("[bpf]");
+        let dynamic_kernel_id = self.strings.to_id("[kernel]");
         let mut ip_times: Vec<(u64, u64)> = Vec::new();
         let mut states: Vec<Option<usize>> = Vec::new();
         let mut emitted: Vec<usize> = Vec::new();
@@ -1858,9 +1866,18 @@ impl ExportMachineOSHooks for ExportMachine {
                 let unload_time = generation.unload_time();
                 if mark_live_kernel_samples(&ip_times, &mut states, generation, gen_index) {
                     let mapping_id = self.map_index;
+                    let filename_id = match self.strings.from_id(generation.name_id()) {
+                        Ok(name) if generation.kind() == KernelDynamicSymbolKind::Bpf ||
+                            name.starts_with("[bpf] ") => bpf_id,
+                        Ok(_) => dynamic_kernel_id,
+                        Err(err) => {
+                            warn!("Unable to resolve kernel dynamic symbol name: {}", err);
+                            dynamic_kernel_id
+                        },
+                    };
                     let mut mapping = ExportMapping::new(
                         generation.load_time(),
-                        bpf_id,
+                        filename_id,
                         generation.start(),
                         generation.end(),
                         0,
@@ -3196,6 +3213,37 @@ mod tests {
         machine.add_kernel_mappings_with(&mut kallsyms);
         assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
         assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn out_of_line_symbols_preserve_bpf_and_kernel_module_identity() {
+        let mut machine = kernel_test_machine();
+        let cases = [
+            (KernelDynamicSymbolKind::Bpf, "bpf_prog_test", "[bpf]"),
+            (KernelDynamicSymbolKind::OutOfLine, "bpf_trampoline_123", "[bpf]"),
+            (KernelDynamicSymbolKind::OutOfLine, "bpf_dispatcher_xdp", "[bpf]"),
+            (KernelDynamicSymbolKind::OutOfLine, "ftrace_trampoline", "[kernel]"),
+            (KernelDynamicSymbolKind::OutOfLine, "kprobe_page", "[kernel]"),
+            (KernelDynamicSymbolKind::Other(99), "unknown", "[kernel]"),
+        ];
+
+        for (index, (kind, name, module)) in cases.iter().enumerate() {
+            let address = BPF_X + index as u64 * 128;
+            let formatted = format!("{} {}", kernel_dynamic_module(*kind, name), name);
+            machine.add_kernel_dynamic_symbol(10, address, 64, *kind, false, &formatted);
+            machine.add_kernel_dynamic_symbol(30, address, 64, *kind, true, &formatted);
+            add_kernel_sample(&mut machine, 10, 20, &[address]);
+            assert_eq!(format!("{} {}", module, name), formatted);
+        }
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+
+        for (index, (_, name, module)) in cases.iter().enumerate() {
+            let address = BPF_X + index as u64 * 128;
+            let mapping = machine.find_process(10).unwrap().find_mapping(address, Some(20)).unwrap();
+            assert_eq!(*module, machine.strings().from_id(mapping.filename_id()).unwrap());
+            assert_eq!(Some(format!("{} {}", module, name)), resolve_kernel(&machine, 10, address, 20));
+            assert_eq!(None, resolve_kernel(&machine, 10, address, 30));
+        }
     }
 
     #[test]

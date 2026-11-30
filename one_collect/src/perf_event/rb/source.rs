@@ -664,6 +664,23 @@ impl RingBufDataSource {
         ring_bufs.retain(|id, _| before.contains(id));
     }
 
+    fn add_system_wide_ksymbol_bufs(
+        ring_bufs: &mut HashMap<u64, CpuRingBuf>,
+        ksymbol_buf_ids: &mut HashSet<u64>,
+        add: impl FnOnce(&mut HashMap<u64, CpuRingBuf>) -> IOResult<()>) -> bool {
+        let before: HashSet<u64> = ring_bufs.keys().copied().collect();
+        if let Err(err) = add(ring_bufs) {
+            Self::remove_new_bufs(ring_bufs, &before);
+            /* Task-scoped records can miss unloads performed by other tasks. */
+            warn!("Unable to observe kernel dynamic symbols system wide ({}); \
+                BPF symbols may be unknown", err);
+            return false;
+        }
+
+        ksymbol_buf_ids.extend(ring_bufs.keys().filter(|id| !before.contains(id)).copied());
+        true
+    }
+
     fn reclaim_ksymbol_bufs(
         ring_bufs: &mut HashMap<u64, CpuRingBuf>,
         ksymbol_buf_ids: &mut HashSet<u64>,
@@ -957,31 +974,11 @@ impl RingBufDataSource {
         if !pids.is_empty() {
             if let Some(ksymbols) = self.kernel_builder.as_ref()
                 .and_then(|builder| builder.ksymbol_only()) {
-                let before: HashSet<u64> = self.ring_bufs.keys().copied().collect();
-                let result = Self::add_cpu_bufs(
-                    None, &None, &self.leader_ids, &mut self.ring_bufs, &ksymbols, None);
-                if let Err(err) = result {
-                    Self::remove_new_bufs(&mut self.ring_bufs, &before);
-                    warn!("Unable to observe kernel dynamic symbols system wide ({}); \
-                        attempting task-scoped collection", err);
-
-                    let task_symbols = self.kernel_builder.as_ref()
-                        .and_then(|builder| builder.task_ksymbol_only()).unwrap();
-                    for pid in pids {
-                        if let Err(err) = Self::add_cpu_bufs(
-                            Some(*pid), &None, &self.leader_ids, &mut self.ring_bufs,
-                            &task_symbols, None) {
-                            Self::remove_new_bufs(&mut self.ring_bufs, &before);
-                            warn!("Unable to observe task-scoped kernel dynamic symbols ({}); \
-                                BPF symbols may be unknown", err);
-                            break;
-                        }
-                    }
-                } else {
-                    self.system_wide_ksymbols = true;
-                }
-                self.ksymbol_buf_ids.extend(
-                    self.ring_bufs.keys().filter(|id| !before.contains(id)).copied());
+                self.system_wide_ksymbols = Self::add_system_wide_ksymbol_bufs(
+                    &mut self.ring_bufs,
+                    &mut self.ksymbol_buf_ids,
+                    |ring_bufs| Self::add_cpu_bufs(
+                        None, &None, &self.leader_ids, ring_bufs, &ksymbols, None));
             }
         }
 
@@ -1603,16 +1600,38 @@ mod tests {
 
     use std::io::Read;
     use std::os::fd::IntoRawFd;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::UnixStream as KsymbolUnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn test_open_buf(attributes: Rc<perf_event_attr>) -> (CpuRingBuf, UnixStream) {
-        let (descriptor, peer) = UnixStream::pair().unwrap();
+    fn test_open_buf(attributes: Rc<perf_event_attr>) -> (CpuRingBuf, KsymbolUnixStream) {
+        let (descriptor, peer) = KsymbolUnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         let mut buf = CpuRingBuf::new(0, attributes);
         buf.fd = Some(descriptor.into_raw_fd());
         (buf, peer)
+    }
+
+    #[test]
+    fn failed_system_wide_ksymbol_setup_does_not_keep_partial_descriptors() {
+        let attributes = Rc::new(RingBufBuilder::common_attributes());
+        let mut ring_bufs = HashMap::new();
+        ring_bufs.insert(1, CpuRingBuf::new(0, attributes.clone()));
+        let mut ksymbol_buf_ids = HashSet::new();
+        let mut attempts = 0;
+
+        let available = RingBufDataSource::add_system_wide_ksymbol_bufs(
+            &mut ring_bufs, &mut ksymbol_buf_ids, |ring_bufs| {
+                attempts += 1;
+                ring_bufs.insert(2, CpuRingBuf::new(1, attributes));
+                Err(IOError::from_raw_os_error(libc::EACCES))
+            });
+
+        assert!(!available);
+        assert_eq!(1, attempts);
+        assert!(ring_bufs.contains_key(&1));
+        assert!(!ring_bufs.contains_key(&2));
+        assert!(ksymbol_buf_ids.is_empty());
     }
 
     #[test]
@@ -1797,7 +1816,7 @@ mod tests {
         let mut ring_bufs = HashMap::new();
         ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
         let mut optional = CpuRingBuf::new(0, attrs.clone());
-        let (descriptor, mut peer) = UnixStream::pair().unwrap();
+        let (descriptor, mut peer) = KsymbolUnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         optional.fd = Some(descriptor.into_raw_fd());
         ring_bufs.insert(2, optional);

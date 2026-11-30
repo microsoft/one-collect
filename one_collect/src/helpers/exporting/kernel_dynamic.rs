@@ -14,6 +14,7 @@
 //! an exact extent and a `[load, unload)` lifetime so that samples can be
 //! resolved against the code that was actually present when they were taken.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 /// The kind of kernel dynamic code a symbol describes.
@@ -155,6 +156,7 @@ pub struct KernelDynamicSymbols {
     snapshots: Vec<SnapshotSymbol>,
     /* Preserve point observations if an inferred lifetime is later discarded. */
     snapshot_observations: Vec<(usize, u64)>,
+    range_index: OnceCell<KernelDynamicRangeIndex>,
     stats: KernelDynamicSymbolStats,
 }
 
@@ -216,11 +218,11 @@ impl KernelDynamicSymbols {
 
     pub fn stats(&self) -> &KernelDynamicSymbolStats { &self.stats }
 
-    pub(crate) fn range_index(&self) -> KernelDynamicRangeIndex {
-        KernelDynamicRangeIndex {
+    pub(crate) fn range_index(&self) -> &KernelDynamicRangeIndex {
+        self.range_index.get_or_init(|| KernelDynamicRangeIndex {
             ranges: KernelDynamicRangeIndex::make_ranges(self.symbols.iter()),
             open: KernelDynamicRangeIndex::make_ranges(self.open.values().map(|index| &self.symbols[*index])),
-        }
+        })
     }
 
     pub(crate) fn stats_mut(&mut self) -> &mut KernelDynamicSymbolStats { &mut self.stats }
@@ -264,6 +266,8 @@ impl KernelDynamicSymbols {
                 return;
             }
         }
+
+        self.range_index.take();
 
         /*
          * Any open generation overlapping the new code must have been
@@ -316,6 +320,8 @@ impl KernelDynamicSymbols {
             self.stats.invalid += 1;
             return;
         }
+
+        self.range_index.take();
 
         if let Some(index) = self.open.remove(&address) {
             let existing = &self.symbols[index];
@@ -437,15 +443,18 @@ impl KernelDynamicSymbols {
     /// called after all records have been supplied and before lookups.
     ///
     /// A snapshot symbol already described by an identical live generation
-    /// is ignored. Conflicting live generations end at the observation time,
-    /// since the snapshot proves they cannot still occupy that range. A
-    /// synthesized BPF name cannot disprove a matching extent and tag.
+    /// is ignored. Conflicting snapshot-only generations leave an unknown
+    /// gap after the last observation when the transition was not recorded.
+    /// A synthesized BPF name cannot disprove a matching extent and tag.
     pub fn apply_snapshots(&mut self) {
         self.apply_snapshots_with(|_, _| false);
     }
 
     pub(crate) fn apply_snapshots_with(&mut self, same_bpf_tag: impl Fn(usize, usize) -> bool) {
         let mut snapshots = std::mem::take(&mut self.snapshots);
+        if !snapshots.is_empty() {
+            self.range_index.take();
+        }
         snapshots.sort_by_key(|snapshot| snapshot.time);
 
         for snapshot in snapshots {
@@ -483,15 +492,30 @@ impl KernelDynamicSymbols {
                 })
                 .map(|(index, _)| index)
                 .collect();
+            let mut snapshot_conflict = false;
             for index in conflicts {
                 let start = self.symbols[index].start;
                 let inferred_later_unload = !self.symbols[index].load_observed &&
                     self.symbols[index].observed_unload_time.is_some_and(|unload| unload > snapshot.time);
+                let last_snapshot = if !self.symbols[index].load_observed &&
+                    self.symbols[index].observed_unload_time.is_none() {
+                    self.snapshot_observations.iter()
+                        .filter(|(observed_index, time)| *observed_index == index && *time < snapshot.time)
+                        .map(|(_, time)| *time)
+                        .max()
+                } else {
+                    None
+                };
                 if self.open.get(&start) == Some(&index) {
                     self.open.remove(&start);
                     self.stats.implicit_unloads += 1;
                 }
-                self.close(index, snapshot.time);
+                if let Some(time) = last_snapshot {
+                    self.close(index, time + 1);
+                    snapshot_conflict = true;
+                } else {
+                    self.close(index, snapshot.time);
+                }
                 if inferred_later_unload {
                     for (_, time) in self.snapshot_observations.iter()
                         .filter(|(observed_index, time)| *observed_index == index && *time < snapshot.time) {
@@ -505,7 +529,7 @@ impl KernelDynamicSymbols {
                 }
             }
 
-            let mut load_time = if uncertain { snapshot.time } else { 0 };
+            let mut load_time = if uncertain || snapshot_conflict { snapshot.time } else { 0 };
             let mut unload_time = if uncertain { snapshot.time.checked_add(1) } else { None };
             let mut described = None;
 
@@ -785,6 +809,21 @@ mod tests {
     }
 
     #[test]
+    fn range_index_updates_after_lifecycle_and_snapshot_changes() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        assert!(!symbols.range_index().any_contains(X));
+        symbols.register(10, X, 64, bpf, 1);
+        assert!(symbols.range_index().open_contains(X));
+        symbols.unregister(20, X, 64, bpf, 1);
+        assert!(symbols.range_index().any_contains(X));
+        assert!(!symbols.range_index().open_contains(X));
+        symbols.add_snapshot(30, X + 128, 64, bpf, 2);
+        symbols.apply_snapshots();
+        assert!(symbols.range_index().open_contains(X + 128));
+    }
+
+    #[test]
     fn snapshot_without_records_stays_open() {
         let bpf = KernelDynamicSymbolKind::Bpf;
         let mut symbols = KernelDynamicSymbols::new();
@@ -1035,6 +1074,30 @@ mod tests {
             assert_eq!(Some(1), names(&symbols, X, 25));
             assert_eq!(None, names(&symbols, X, 26));
             assert_eq!(None, names(&symbols, X, 40));
+        }
+    }
+
+    #[test]
+    fn conflicting_snapshot_only_generations_leave_unobserved_gap_unknown() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for separate_passes in [false, true] {
+            for (offset, len) in [(0, 64), (16, 32)] {
+                let mut symbols = KernelDynamicSymbols::new();
+                symbols.add_snapshot(20, X, 64, bpf, 1);
+                symbols.add_snapshot(23, X, 64, bpf, 1);
+                if separate_passes {
+                    symbols.apply_snapshots();
+                }
+                symbols.add_snapshot(30, X + offset, len, bpf, 2);
+                symbols.apply_snapshots();
+
+                assert_eq!(Some(1), names(&symbols, X + offset, 20));
+                assert_eq!(Some(1), names(&symbols, X + offset, 23));
+                assert_eq!(None, names(&symbols, X + offset, 24));
+                assert_eq!(None, names(&symbols, X + offset, 29));
+                assert_eq!(Some(2), names(&symbols, X + offset, 30));
+                assert_eq!(Some(2), names(&symbols, X + offset, 31));
+            }
         }
     }
 
