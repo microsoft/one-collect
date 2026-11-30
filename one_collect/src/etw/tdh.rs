@@ -17,7 +17,7 @@
 //! schemas by `(ManifestId, Id, Version)`, where `ManifestId` identifies one
 //! distinct manifest content.  All keyspaces are split by pointer width and
 //! index into one shared arena of decoded schemas (append-only, except that
-//! slots of evicted in-band manifests are recycled).  Because the format uses
+//! slots of freed in-band manifests are recycled).  Because the format uses
 //! the framework's standard `LocationType`
 //! conventions (`StaticString`, `StaticUTF16String`, etc. with `size = 0`
 //! for variable-length fields), the cached `EventFormat` is schema-stable:
@@ -28,16 +28,18 @@
 //! Source selection is transparent and happens per event in
 //! [`TdhDecoder::decode`]:
 //!
-//! 1. An event carrying an inline SCHEMA_TL item takes the **TraceLogging**
+//! 1. An event carrying an inline SCHEMA_TL item takes the TraceLogging
 //!    path, even when its provider also emitted an in-band manifest (an
 //!    `EventSource` may write some events via TraceLogging).
 //! 2. Classic (MOF/WBEM) events are rejected as `Unsupported`.
-//! 3. An **EventSource in-band manifest chunk** (`Id 0xFFFE`, `Opcode 0xFE`,
+//! 3. An EventSource in-band manifest chunk (`Id 0xFFFE`, `Opcode 0xFE`,
 //!    `Task 0xFFFE`) is consumed as schema metadata and reported as
 //!    [`TdhDecodeError::InbandManifest`]; it never reaches TDH.
-//! 4. An event defined by a reassembled **in-band manifest** for its
-//!    `(provider, process)` is decoded from that manifest.
-//! 5. Anything else takes the **OS-registered manifest** path.
+//! 4. An event defined by the in-band manifest its own process sent is
+//!    decoded from that manifest.
+//! 5. Anything else takes the OS-registered manifest path.  If that lookup
+//!    returns `NotFound` and every process that sent a manifest for the
+//!    provider agrees on one, the event is decoded from that manifest.
 //!
 //! TraceLogging and OS-registered manifests share `TdhGetEventInformation`
 //! as their schema source, so their byte-level decoding is source-agnostic.
@@ -62,7 +64,8 @@
 //!
 //! - **Not yet supported** (future work): map / enum value resolution,
 //!   array-typed properties, and properties whose length or count is given
-//!   by another (non-adjacent) property.
+//!   by another property (except the EventSource `byte[]` length in in-band
+//!   manifests).
 //!
 //! Unsupported arrays, including struct arrays, and all following fields
 //! are represented by zero-sized [`LocationType::Static`] slots that expose
@@ -91,10 +94,11 @@
 //! emitting process, so processes running different builds of the same
 //! `EventSource` each decode with their own layout (see the `eventsource`
 //! module).  Events that arrive before their manifest is complete fall
-//! through to the OS-registered path (normally `NotFound`).  Once an in-band
-//! manifest is available it takes precedence over an OS-registered manifest
-//! for the same provider.  Ingestion problems never fail the stream; they are
-//! counted in [`TdhDecoder::inband_manifest_stats`].
+//! through to the OS-registered path (normally `NotFound`).  A manifest takes
+//! precedence over an OS-registered manifest only for the process that sent
+//! it; other processes use it only when no OS-registered manifest exists.
+//! Ingestion problems never fail the stream; they are counted in
+//! [`TdhDecoder::inband_manifest_stats`].
 
 use super::abi::{EVENT_HEADER_EXT_TYPE_PROV_TRAITS, EVENT_RECORD, EventRecordExt};
 use super::eventsource::{self, InbandManifestStore, ManifestId, Resolved};
@@ -213,7 +217,7 @@ pub enum TdhDecodeError {
     /// `Opcode 0xFE`, `Task 0xFFFE`).  It was consumed as schema metadata
     /// and has no payload to decode.
     ///
-    /// Returned for **every** such event, whether or not the chunk was
+    /// Returned for every such event, whether or not the chunk was
     /// accepted, so consumers can drop all manifest metadata with one rule.
     /// Ingestion problems are reported via
     /// [`TdhDecoder::inband_manifest_stats`].  Diagnostic consumers still
@@ -280,14 +284,6 @@ pub struct InbandManifestStats {
     pub manifests_evicted: u64,
 }
 
-impl InbandManifestStats {
-    /// Sum of the counters that indicate a manifest was (partially) lost:
-    /// envelope errors, rejected manifests, orphan chunks and dropped partials.
-    pub fn ingest_errors(&self) -> u64 {
-        self.envelope_errors + self.xml_errors + self.orphan_chunks + self.partials_dropped
-    }
-}
-
 // ── Cached schema ───────────────────────────────────────────────────
 
 /// Cached schema: the event name, optional manifest provider name, and the
@@ -343,7 +339,7 @@ struct ManifestEventKey {
 
 /// Identity of an in-band EventSource event's schema.
 ///
-/// `manifest` identifies one distinct manifest *content* (see the
+/// `manifest` identifies one distinct manifest content (see the
 /// `eventsource` module), so processes sending identical manifests share
 /// cache entries, while differing builds of the same provider never alias.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -365,7 +361,7 @@ struct InbandEventKey {
 ///
 /// TraceLogging and OS-manifest slots are never removed, so their indices
 /// stay valid for the life of the cache.  In-band slots are released when
-/// their manifest is evicted from the in-band store ([`Self::remove_inband`])
+/// their manifest is freed from the in-band store ([`Self::remove_inband`])
 /// and recycled through `free`; their map entries are removed at the same
 /// time, so no live map entry ever points at a recycled slot.
 ///
@@ -664,10 +660,11 @@ impl TdhDecoder {
     /// The schema source is selected per event (see the module docs):
     /// an inline `EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL` item selects the
     /// TraceLogging path; an EventSource manifest-chunk event is consumed and
-    /// reported as [`TdhDecodeError::InbandManifest`]; an event defined by an
-    /// in-band EventSource manifest for its `(provider, process)` is decoded
-    /// from that manifest; anything else is resolved as an OS-registered
-    /// manifest event through its `(Provider, Id, Version)` identity.
+    /// reported as [`TdhDecodeError::InbandManifest`]; an event defined by the
+    /// in-band EventSource manifest its own process sent is decoded from that
+    /// manifest; anything else is resolved as an OS-registered manifest event
+    /// through its `(Provider, Id, Version)` identity, falling back to an
+    /// agreed in-band manifest when that lookup returns `NotFound`.
     ///
     /// All cache interaction is centralized here: the source is classified,
     /// the cache is probed, and only on a miss is a `decode_*` helper called
@@ -2625,6 +2622,7 @@ mod tests {
         (id, version, opcode, task): (u16, u8, u8, u16),
         user_data: &[u8],
     ) -> EVENT_RECORD {
+        // SAFETY: `EVENT_RECORD` is plain C data; all-zero is a valid value.
         let mut record: EVENT_RECORD = unsafe { std::mem::zeroed() };
         // SAFETY: `Guid` and `windows_sys::core::GUID` are layout-identical
         // (asserted in `abi.rs`).
@@ -2706,7 +2704,10 @@ mod tests {
         let stats = decoder.inband_manifest_stats();
         assert_eq!(stats.chunks, 3);
         assert_eq!(stats.manifests_completed, 1);
-        assert_eq!(stats.ingest_errors(), 0);
+        assert_eq!(
+            (stats.envelope_errors, stats.xml_errors, stats.orphan_chunks, stats.partials_dropped),
+            (0, 0, 0, 0),
+        );
     }
 
     #[test]
@@ -2764,8 +2765,12 @@ mod tests {
         let schema = build_tl_schema("OneCollect-Test-InbandManifest", "MixedTl", &[("Value", TL_UINT32)]);
         let (prov, evt) = split_tl_schema(&schema);
         let user_data = 4242u32.to_le_bytes();
+        // SAFETY: `EVENT_HEADER_EXTENDED_DATA_ITEM` is plain C data; all-zero
+        // is a valid value.
         let mut ext_items: [EVENT_HEADER_EXTENDED_DATA_ITEM; 2] = unsafe { std::mem::zeroed() };
         let mut record = build_test_record(prov, evt, &mut ext_items, &user_data);
+        // SAFETY: `Guid` and `windows_sys::core::GUID` are layout-identical
+        // (asserted in `abi.rs`).
         record.EventHeader.ProviderId = unsafe { std::mem::transmute::<Guid, windows_sys::core::GUID>(TEST_PROVIDER) };
         record.EventHeader.ProcessId = 10;
         record.EventHeader.EventDescriptor.Id = 1;
@@ -2860,7 +2865,7 @@ mod tests {
         assert_eq!(stats.envelope_errors, 1);
         assert_eq!(stats.orphan_chunks, 1);
         assert_eq!(stats.xml_errors, 1);
-        assert_eq!(stats.ingest_errors(), 3);
+        assert_eq!(stats.partials_dropped, 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! .NET `EventSource` in-band manifest support for [`TdhDecoder`].
 //!
 //! Default-mode (manifest) EventSource providers do not register their
-//! manifest with the OS; instead they emit it **in-band** as chunked events
+//! manifest with the OS; instead they emit it in-band as chunked events
 //! (`Id 0xFFFE`, `Opcode 0xFE`, `Task 0xFFFE`) whenever an ETW session enables
 //! them, on capture-state requests, and on dispose.  This module:
 //!
@@ -21,7 +21,7 @@
 //! `(provider GUID, process ID)`, and interned by content so identical
 //! manifests (the common case) share one [`ManifestId`] and one set of cached
 //! schemas.  When a process has no binding of its own, the provider's manifest
-//! is used only if *every* bound process agrees on it **and** the OS has no
+//! is used only if every bound process agrees on it and the OS has no
 //! registered manifest for the event (any process can emit manifest chunks
 //! under any provider GUID, so a fallback must never override a registered
 //! schema); conflicting manifests are never guessed between.
@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
-use tracing::{debug, warn};
+use tracing::{debug, trace, warn};
 use twox_hash::XxHash64;
 
 use crate::Guid;
@@ -147,7 +147,7 @@ impl InbandManifestStore {
 
         match result.outcome {
             ChunkOutcome::Pending => {
-                debug!(pid, tid, "EventSource manifest chunk accepted");
+                trace!(pid, tid, "EventSource manifest chunk accepted");
             }
             ChunkOutcome::Complete(bytes) => {
                 self.stats.manifests_completed += 1;

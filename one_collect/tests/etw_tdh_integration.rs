@@ -9,13 +9,14 @@
 //! [`TdhDecoder`], and assert that the decoded field values match what
 //! was written.
 //!
-//! The final test ([`tdh_decodes_manifest_kernel_process_events`])
-//! instead exercises the *manifest* decode path against a live,
-//! always-registered OS provider (`Microsoft-Windows-Kernel-Process`).
-//! It cannot fabricate a registered manifest, so it triggers real
-//! process-lifetime events by spawning short-lived child processes and
-//! asserts that they decode through `TdhGetEventInformation` into a real
-//! `EventFormat` with a Task-derived event name.
+//! [`tdh_decodes_manifest_kernel_process_events`] instead exercises the
+//! manifest decode path against a live, always-registered OS provider
+//! (`Microsoft-Windows-Kernel-Process`).  It triggers real process-lifetime
+//! events by spawning short-lived child processes and asserts that they
+//! decode through `TdhGetEventInformation` into a real `EventFormat` with a
+//! Task-derived event name.  `tdh_decodes_compiled_manifest_all_types`
+//! compiles and registers a test manifest at run time and checks every
+//! inType the decoder supports.
 //!
 //! The EventSource tests at the end of the file exercise the in-band
 //! manifest path: `tdh_decodes_eventsource_inband_manifest` emulates the
@@ -1792,7 +1793,7 @@ fn tdh_decodes_compiled_manifest_all_types() {
 // emulates that protocol through `EventRegister`/`EventWrite` (no .NET
 // dependency, so it runs in CI) using the real EventSource-generated
 // manifest in `test_assets/eventsource/`, split into several chunks.  It
-// also writes a TraceLogging event under the *same* provider GUID, the
+// also writes a TraceLogging event under the same provider GUID, the
 // mixed-mode case an EventSource can produce.
 //
 // `tdh_decodes_live_dotnet_eventsource` drives a real .NET EventSource
@@ -1878,7 +1879,8 @@ impl EventSourceEmulator {
     }
 
     /// Writes `manifest` as EventSource manifest chunks of at most
-    /// `chunk_size` bytes, exactly as `EventSource.SendManifest` does.
+    /// `chunk_size` bytes, using the `ManifestEnvelope` layout that
+    /// `EventSource.SendManifest` writes.
     fn write_manifest(&self, manifest: &[u8], chunk_size: usize) -> u32 {
         let total = manifest.len().div_ceil(chunk_size) as u16;
         for (n, chunk) in manifest.chunks(chunk_size).enumerate() {
@@ -2063,6 +2065,8 @@ fn tdh_decodes_eventsource_inband_manifest() {
     let tl_provider: &'static tld::Provider = Box::leak(Box::new(
         tld::Provider::new(ES_PROVIDER_NAME, &tld::Provider::options()),
     ));
+    // SAFETY: the provider is leaked, so it stays at a stable address until
+    // the process exits (see `tdh_decodes_tracelogging_dynamic_events`).
     unsafe {
         Pin::new_unchecked(tl_provider).register();
     }

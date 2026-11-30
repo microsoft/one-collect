@@ -36,7 +36,9 @@ dotnet run -c Release -- manifest ..\one_collect_test_eventsource.xml
 
 `tdh_decodes_live_dotnet_eventsource` in `tests/etw_tdh_integration.rs` drives a
 real EventSource process. The test is skipped unless `ONE_COLLECT_ES_FIXTURE`
-points to the fixture executable. It must run from an elevated shell.
+points to the fixture executable. Like the other ETW integration tests, it needs
+ETW session permissions: membership in Performance Log Users or an elevated
+shell. CI doesn't set `ONE_COLLECT_ES_FIXTURE`, so it runs only locally.
 
 ```powershell
 cd one_collect\test_assets\eventsource\EsFixture
@@ -46,5 +48,5 @@ cd ..\..\..
 cargo test --test etw_tdh_integration tdh_decodes_live_dotnet_eventsource -- --ignored --nocapture --test-threads=1
 ```
 
-The always-available `tdh_decodes_eventsource_inband_manifest` test emulates the
-same protocol through `EventRegister`/`EventWrite`, so it doesn't need .NET.
+The `tdh_decodes_eventsource_inband_manifest` test emulates the same protocol
+through `EventRegister`/`EventWrite`, so it doesn't need .NET and runs in CI.

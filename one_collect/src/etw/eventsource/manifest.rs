@@ -35,7 +35,6 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     TDH_INTYPE_MANIFEST_COUNTEDANSISTRING,
     TDH_INTYPE_MANIFEST_COUNTEDSTRING,
     TDH_INTYPE_POINTER,
-    TDH_INTYPE_SID,
     TDH_INTYPE_SYSTEMTIME,
     TDH_INTYPE_UINT16,
     TDH_INTYPE_UINT32,
@@ -248,7 +247,6 @@ fn map_in_type(in_type: &str) -> Option<i32> {
         "win:Pointer" | "trace:SizeT" => TDH_INTYPE_POINTER,
         "win:FILETIME" => TDH_INTYPE_FILETIME,
         "win:SYSTEMTIME" => TDH_INTYPE_SYSTEMTIME,
-        "win:SID" => TDH_INTYPE_SID,
         "win:HexInt32" => TDH_INTYPE_HEXINT32,
         "win:HexInt64" => TDH_INTYPE_HEXINT64,
         "win:UnicodeString" => TDH_INTYPE_UNICODESTRING,
@@ -622,6 +620,24 @@ mod tests {
             data("ptr", "win:Pointer"),
             data("color", "win:UInt32"),
         ]);
+    }
+
+    #[test]
+    fn sid_is_unsupported_and_hides_trailing_fields() {
+        // EventSource never emits `win:SID`, and a SID has no fixed size, so
+        // it must not leave later fields at a guessed offset.
+        let xml = r#"<events><provider name="P" guid="{00000000-0000-0000-0000-000000000042}">
+<events><event value="1" symbol="One" template="T"/></events>
+<templates><template tid="T"><data name="sid" inType="win:SID"/><data name="after" inType="win:UInt32"/></template></templates>
+</provider></events>"#;
+
+        let m = parse(xml.as_bytes(), &Guid::from_u128(0x42)).unwrap();
+        let fields = &m.events[&(1, 0)].fields;
+        assert_eq!(fields[0].kind, FieldKind::Unsupported);
+
+        let format = build_format(fields, false);
+        let after = &format.fields()[1];
+        assert_eq!((after.location, after.offset, after.size), (LocationType::Static, 0, 0));
     }
 
     #[test]

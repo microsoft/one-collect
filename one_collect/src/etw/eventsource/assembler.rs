@@ -3,8 +3,8 @@
 
 //! Reassembly of EventSource in-band manifest chunks.
 //!
-//! The manifest envelope has no emission identifier, so **chunk 0 anchors an
-//! emission**: it always (re)starts the partial manifest for its stream, which
+//! The manifest envelope has no emission identifier, so chunk 0 anchors an
+//! emission: it always (re)starts the partial manifest for its stream, which
 //! also covers the sender's `EventTooBig` retry (it halves the chunk size and
 //! restarts at chunk 0 with a new `TotalChunks`).  Chunks `1..N` may then
 //! arrive in any order (tolerating per-CPU buffer reordering in real-time
