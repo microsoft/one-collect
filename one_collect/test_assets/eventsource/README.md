@@ -20,10 +20,13 @@ as chunked ETW events and doesn't register it with the OS.
 | 5 | `Ping` | no parameters (no `template` attribute) |
 | 6 / 7 | `RequestStart` / `RequestStop` | `int`; these events share task `Request` |
 | 8 | `Versioned` | `int`, event version 2 |
+| 9 | `SmallEnums` | `byte`- and `short`-backed enums, `int`; the manifest declares `win:UInt8` / `win:UInt16`, but EventSource writes each enum as 4 bytes |
 
 In `emit` mode, the fixture also calls `EventSource.Write("MixedTl", ...)`. This
 emits a self-describing (TraceLogging) event from the same provider, which covers
-the mixed-mode case.
+the mixed-mode case. With `emit <seconds> wait`, the fixture creates its
+EventSource, which sends the manifest, only after a line arrives on stdin, so the
+live test can record the fixture's process ID first.
 
 ## Regenerating the manifest
 

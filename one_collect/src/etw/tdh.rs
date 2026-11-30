@@ -37,9 +37,7 @@
 //!    [`TdhDecodeError::InbandManifest`]; it never reaches TDH.
 //! 4. An event defined by the in-band manifest its own process sent is
 //!    decoded from that manifest.
-//! 5. Anything else takes the OS-registered manifest path.  If that lookup
-//!    returns `NotFound` and every process that sent a manifest for the
-//!    provider agrees on one, the event is decoded from that manifest.
+//! 5. Anything else takes the OS-registered manifest path.
 //!
 //! TraceLogging and OS-registered manifests share `TdhGetEventInformation`
 //! as their schema source, so their byte-level decoding is source-agnostic.
@@ -94,19 +92,22 @@
 //! emitting process, so processes running different builds of the same
 //! `EventSource` each decode with their own layout (see the `eventsource`
 //! module).  Events that arrive before their manifest is complete fall
-//! through to the OS-registered path (normally `NotFound`).  A manifest takes
-//! precedence over an OS-registered manifest only for the process that sent
-//! it; other processes use it only when no OS-registered manifest exists.
+//! through to the OS-registered path (normally `NotFound`).  A manifest is
+//! used only for the process that sent it, where it takes precedence over an
+//! OS-registered manifest; any process can write manifest chunks under any
+//! provider GUID, so events from other processes take the OS-registered path.
 //! Ingestion problems never fail the stream; they are counted in
 //! [`TdhDecoder::inband_manifest_stats`].
 
 use super::abi::{EVENT_HEADER_EXT_TYPE_PROV_TRAITS, EVENT_RECORD, EventRecordExt};
-use super::eventsource::{self, InbandManifestStore, ManifestId, Resolved};
+use super::eventsource::{self, InbandManifestStore, ManifestId};
+use super::eventsource::manifest::FieldDef;
 use crate::Guid;
 use crate::event::{EventData, EventField, EventFormat, LocationType};
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, trace, warn};
 use twox_hash::XxHash64;
@@ -272,11 +273,13 @@ pub struct InbandManifestStats {
     /// Reassembled manifests rejected as malformed XML, non-UTF-8, over a
     /// limit, or not matching the emitting provider GUID.
     pub xml_errors: u64,
-    /// Non-zero chunks discarded because their emission's chunk 0 was not
-    /// seen (e.g. lost, or collection started mid-emission).
-    pub orphan_chunks: u64,
+    /// Chunks discarded because they were written before their stream's
+    /// chunk 0, so they belong to an earlier emission (whose chunk 0 was
+    /// lost or arrived before collection started).
+    pub stale_chunks: u64,
     /// Partial manifests abandoned (restarted, duplicate or mismatched chunk,
-    /// too large, expired, or evicted).
+    /// too large, expired, or evicted).  Chunks still waiting for chunk 0
+    /// when their partial expires count here.
     pub partials_dropped: u64,
     /// `(provider, process)` bindings evicted because the store was full.
     pub bindings_evicted: u64,
@@ -301,8 +304,9 @@ struct CachedSchema {
     provider_name: Option<String>,
     /// Schema-stable `EventFormat`: field offsets are absolute for
     /// fixed-size fields, and the framework's skip chain handles
-    /// variable-length fields lazily via `size = 0`.
-    format: EventFormat,
+    /// variable-length fields lazily via `size = 0`.  Shared by in-band
+    /// events that use the same template.
+    format: Arc<EventFormat>,
     /// Monotonic ID assigned at insertion time.
     schema_id: SchemaId,
     /// Which schema source produced this schema.
@@ -383,6 +387,10 @@ struct SchemaCache {
     /// In-band `(ManifestId, Id, Version)` → arena index (64/32-bit payloads).
     inband_64: HashMap<InbandEventKey, usize, XxBuildHasher>,
     inband_32: HashMap<InbandEventKey, usize, XxBuildHasher>,
+    /// Compiled formats of in-band templates, keyed by `(ManifestId,
+    /// template, is_32bit)`.  Events that share a template share one format,
+    /// so compiled formats stay proportional to the manifest's size.
+    inband_formats: HashMap<(ManifestId, Option<u32>, bool), Arc<EventFormat>, XxBuildHasher>,
     /// Manifest keys whose decoding source is permanently unsupported
     /// (WPP / WBEM reached via the manifest dispatch path).  Caching these
     /// avoids a `TdhGetEventInformation` round trip on every subsequent event
@@ -404,12 +412,14 @@ impl SchemaCache {
             manifest_32: HashMap::with_hasher(XxBuildHasher::default()),
             inband_64: HashMap::with_hasher(XxBuildHasher::default()),
             inband_32: HashMap::with_hasher(XxBuildHasher::default()),
+            inband_formats: HashMap::with_hasher(XxBuildHasher::default()),
             manifest_unsupported: HashSet::with_hasher(XxBuildHasher::default()),
         }
     }
 
-    /// Releases every cached schema built from in-band manifest `manifest`
-    /// (both pointer widths), making their slots available for reuse.
+    /// Releases every cached schema and compiled format built from in-band
+    /// manifest `manifest` (both pointer widths), making their slots
+    /// available for reuse.
     fn remove_inband(&mut self, manifest: ManifestId) {
         for map in [&mut self.inband_64, &mut self.inband_32] {
             map.retain(|key, idx| {
@@ -421,6 +431,22 @@ impl SchemaCache {
                 false
             });
         }
+        self.inband_formats.retain(|(m, _, _), _| *m != manifest);
+    }
+
+    /// Returns the compiled format of an in-band template, building it on
+    /// first use.
+    fn inband_format(
+        &mut self,
+        manifest: ManifestId,
+        template: Option<u32>,
+        fields: &[FieldDef],
+        is_32bit: bool,
+    ) -> Arc<EventFormat> {
+        let format = self.inband_formats
+            .entry((manifest, template, is_32bit))
+            .or_insert_with(|| Arc::new(eventsource::manifest::build_format(fields, is_32bit)));
+        Arc::clone(format)
     }
 
     /// Returns the index of a cached schema, or `None` on a miss.
@@ -626,16 +652,9 @@ pub struct TdhDecoder {
     next_schema_id: u64,
     /// EventSource in-band manifest assembly and storage.
     inband: InbandManifestStore,
-    /// OS-manifest keys confirmed `NotFound` while an agreed fallback
-    /// in-band manifest exists (see [`Resolved::Fallback`]).  Lets later
-    /// events use the fallback without a `TdhGetEventInformation` call.
-    os_manifest_absent: HashSet<ManifestEventKey, XxBuildHasher>,
     /// `decode()` call counter driving the amortized partial-manifest sweep.
     decode_calls: u64,
 }
-
-/// Bound on [`TdhDecoder::os_manifest_absent`]; the set is cleared when full.
-const MAX_OS_MANIFEST_ABSENT: usize = 65536;
 
 impl TdhDecoder {
     /// Creates a new decoder with an empty schema cache.
@@ -645,7 +664,6 @@ impl TdhDecoder {
             tei_buf: AlignedTeiBuf::new(),
             next_schema_id: 0,
             inband: InbandManifestStore::default(),
-            os_manifest_absent: HashSet::with_hasher(XxBuildHasher::default()),
             decode_calls: 0,
         }
     }
@@ -663,8 +681,7 @@ impl TdhDecoder {
     /// reported as [`TdhDecodeError::InbandManifest`]; an event defined by the
     /// in-band EventSource manifest its own process sent is decoded from that
     /// manifest; anything else is resolved as an OS-registered manifest event
-    /// through its `(Provider, Id, Version)` identity, falling back to an
-    /// agreed in-band manifest when that lookup returns `NotFound`.
+    /// through its `(Provider, Id, Version)` identity.
     ///
     /// All cache interaction is centralized here: the source is classified,
     /// the cache is probed, and only on a miss is a `decode_*` helper called
@@ -696,15 +713,10 @@ impl TdhDecoder {
         // `(Provider, Id, Version)` tuple (their `Id` is commonly `0`, so
         // multiple such events would collapse onto one key), so they can never
         // form a valid `ManifestEventKey`.
-        //
-        // `fallback` is set when the only in-band manifest available is one
-        // the emitting process did not send itself.  Any process can emit
-        // manifest chunks under any provider GUID, so such a manifest is used
-        // only once the OS lookup confirms no registered manifest exists.
-        let (source, fallback) = match record.extended_data_bytes(EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL as u16) {
+        let source = match record.extended_data_bytes(EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL as u16) {
             // SCHEMA_TL wins even for providers with an in-band manifest: an
             // EventSource may write some events via TraceLogging.
-            Some(schema_tl_bytes) => (SchemaSource::TraceLogging(schema_tl_bytes), None),
+            Some(schema_tl_bytes) => SchemaSource::TraceLogging(schema_tl_bytes),
             None => {
                 if (record.EventHeader.Flags & EVENT_HEADER_FLAG_CLASSIC_HEADER) != 0 {
                     return Err(TdhDecodeError::Unsupported);
@@ -717,37 +729,25 @@ impl TdhDecoder {
                     return Err(TdhDecodeError::InbandManifest);
                 }
 
-                let os_key = ManifestEventKey { provider, id: desc.Id, version: desc.Version };
-                let inband_key = |manifest| InbandEventKey { manifest, id: desc.Id, version: desc.Version };
-
+                // Only a manifest the emitting process sent itself is used:
+                // any process can write manifest chunks under any GUID.
                 let pid = record.EventHeader.ProcessId;
                 match self.inband.resolve(provider, pid, desc.Id, desc.Version) {
-                    Some(Resolved::Bound(m)) => (SchemaSource::Inband(inband_key(m)), None),
-                    Some(Resolved::Fallback(m)) if self.os_manifest_absent.contains(&os_key) => {
-                        (SchemaSource::Inband(inband_key(m)), None)
-                    }
-                    Some(Resolved::Fallback(m)) => {
-                        (SchemaSource::Manifest(os_key), Some((os_key, inband_key(m))))
-                    }
-                    None => (SchemaSource::Manifest(os_key), None),
+                    Some(manifest) => SchemaSource::Inband(InbandEventKey {
+                        manifest,
+                        id: desc.Id,
+                        version: desc.Version,
+                    }),
+                    None => SchemaSource::Manifest(ManifestEventKey {
+                        provider,
+                        id: desc.Id,
+                        version: desc.Version,
+                    }),
                 }
             }
         };
 
-        let idx = match self.cached_or_decode(source, record, is_32bit) {
-            Ok(idx) => idx,
-            Err(TdhDecodeError::NotFound) if fallback.is_some() => {
-                let (os_key, inband_key) = fallback.expect("checked by guard");
-                // Remember the OS miss so later events skip the TDH round
-                // trip and go straight to the agreed in-band manifest.
-                if self.os_manifest_absent.len() >= MAX_OS_MANIFEST_ABSENT {
-                    self.os_manifest_absent.clear();
-                }
-                self.os_manifest_absent.insert(os_key);
-                self.cached_or_decode(SchemaSource::Inband(inband_key), record, is_32bit)?
-            }
-            Err(e) => return Err(e),
-        };
+        let idx = self.cached_or_decode(source, record, is_32bit)?;
 
         let schema = self.cache.get(idx);
 
@@ -813,22 +813,18 @@ impl TdhDecoder {
             record.EventHeader.ProcessId,
             record.EventHeader.ThreadId,
             record.user_data_slice(),
+            record.EventHeader.TimeStamp,
             Instant::now(),
         );
 
-        let freed = self.inband.take_freed();
-        if !freed.is_empty() {
-            // Fallback decisions may refer to freed manifests; re-confirm.
-            self.os_manifest_absent.clear();
-        }
-        for manifest in freed {
+        for manifest in self.inband.take_freed() {
             self.cache.remove_inband(manifest);
         }
     }
 
     /// Builds the schema for an in-band EventSource event after a cache miss.
     fn decode_inband(
-        &self,
+        &mut self,
         key: &InbandEventKey,
         is_32bit: bool,
     ) -> Result<CachedSchema, TdhDecodeError> {
@@ -840,7 +836,7 @@ impl TdhDecoder {
 
         let schema = CachedSchema {
             event_name: def.name.clone(),
-            format: eventsource::manifest::build_format(&def.fields, is_32bit),
+            format: self.cache.inband_format(key.manifest, def.template, &def.fields, is_32bit),
             schema_id: SchemaId(0), // assigned by caller
             provider_name: Some(provider_name.to_string()),
             source: SchemaSourceKind::InbandManifest,
@@ -965,7 +961,7 @@ fn build_cached_schema(tei_buf: &[u8], is_32bit: bool) -> Result<CachedSchema, T
         return Ok(CachedSchema {
             event_name,
             provider_name,
-            format: EventFormat::new(),
+            format: Arc::new(EventFormat::new()),
             schema_id: SchemaId(0), // assigned by caller
             source,
         });
@@ -1006,7 +1002,7 @@ fn build_cached_schema(tei_buf: &[u8], is_32bit: bool) -> Result<CachedSchema, T
     Ok(CachedSchema {
         event_name,
         provider_name,
-        format,
+        format: Arc::new(format),
         schema_id: SchemaId(0), // assigned by caller
         source,
     })
@@ -1947,7 +1943,7 @@ mod tests {
         decoder.cache.insert(SchemaSource::Manifest(key), false, CachedSchema {
             event_name: String::new(),
             provider_name: Some("ManifestProvider".to_string()),
-            format: EventFormat::new(),
+            format: Arc::new(EventFormat::new()),
             schema_id: SchemaId(7),
             source: SchemaSourceKind::RegisteredManifest,
         });
@@ -2461,7 +2457,7 @@ mod tests {
         let mk = |name: &str| CachedSchema {
             event_name: name.to_string(),
             provider_name: None,
-            format: EventFormat::new(),
+            format: Arc::new(EventFormat::new()),
             schema_id: SchemaId(0),
             source: SchemaSourceKind::TraceLogging,
         };
@@ -2583,7 +2579,7 @@ mod tests {
         let mk = |name: &str| CachedSchema {
             event_name: name.to_string(),
             provider_name: None,
-            format: EventFormat::new(),
+            format: Arc::new(EventFormat::new()),
             schema_id: SchemaId(0),
             source: SchemaSourceKind::TraceLogging,
         };
@@ -2705,7 +2701,7 @@ mod tests {
         assert_eq!(stats.chunks, 3);
         assert_eq!(stats.manifests_completed, 1);
         assert_eq!(
-            (stats.envelope_errors, stats.xml_errors, stats.orphan_chunks, stats.partials_dropped),
+            (stats.envelope_errors, stats.xml_errors, stats.stale_chunks, stats.partials_dropped),
             (0, 0, 0, 0),
         );
     }
@@ -2753,6 +2749,26 @@ mod tests {
         assert_eq!(decoder.decode(&start).unwrap().event_name, Some("RequestStart"));
         let stop = es_record(TEST_PROVIDER, 10, (7, 0, 2, 1), &payload);
         assert_eq!(decoder.decode(&stop).unwrap().event_name, Some("RequestStop"));
+    }
+
+    #[test]
+    fn inband_manifest_decodes_narrow_enums_as_four_bytes() {
+        let mut decoder = TdhDecoder::new();
+        feed_manifest(&mut decoder, TEST_PROVIDER, 10, TEST_MANIFEST.as_bytes(), 1);
+
+        // SmallEnums(ByteColor color, ShortLevel level, int after): the
+        // manifest declares win:UInt8 / win:UInt16, but EventSource writes
+        // each enum as a 4-byte integer.
+        let mut payload = 200u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&(-2i32).to_le_bytes());
+        payload.extend_from_slice(&4321i32.to_le_bytes());
+        let record = es_record(TEST_PROVIDER, 10, (9, 0, 0, 0xFFF5), &payload);
+        let event = decoder.decode(&record).unwrap();
+        assert_eq!(values(&event), vec![
+            ("color", &200u32.to_le_bytes()[..]),
+            ("level", &(-2i32).to_le_bytes()[..]),
+            ("after", &4321i32.to_le_bytes()[..]),
+        ]);
     }
 
     #[test]
@@ -2852,8 +2868,10 @@ mod tests {
         let record = es_record(TEST_PROVIDER, 10, MANIFEST_DESC, &bad_magic);
         assert!(matches!(decoder.decode(&record), Err(TdhDecodeError::InbandManifest)));
 
-        let orphan = build_chunk(3, 2, b"zz");
-        let record = es_record(TEST_PROVIDER, 10, MANIFEST_DESC, &orphan);
+        // A chunk that arrives before its chunk 0 (from another process) is
+        // buffered, not rejected.
+        let early = build_chunk(3, 2, b"zz");
+        let record = es_record(TEST_PROVIDER, 11, MANIFEST_DESC, &early);
         assert!(matches!(decoder.decode(&record), Err(TdhDecodeError::InbandManifest)));
 
         let bad_xml = build_chunk(1, 0, b"<events><provider");
@@ -2863,9 +2881,10 @@ mod tests {
         let stats = decoder.inband_manifest_stats();
         assert_eq!(stats.chunks, 3);
         assert_eq!(stats.envelope_errors, 1);
-        assert_eq!(stats.orphan_chunks, 1);
+        assert_eq!(stats.stale_chunks, 0);
         assert_eq!(stats.xml_errors, 1);
         assert_eq!(stats.partials_dropped, 0);
+        assert!(decoder.inband.has_partials());
     }
 
     #[test]
@@ -2924,6 +2943,7 @@ mod tests {
         // The same process re-emits a different manifest (new build).
         feed_manifest(&mut decoder, TEST_PROVIDER, 10, manifest("win:UInt64").as_bytes(), 1);
         assert!(decoder.cache.inband_64.is_empty(), "old schemas purged");
+        assert!(decoder.cache.inband_formats.is_empty(), "old formats purged");
         assert_eq!(decoder.cache.free.len(), 1);
 
         let e = decoder.decode(&record).unwrap();
@@ -2933,29 +2953,44 @@ mod tests {
     }
 
     #[test]
-    fn unbound_process_uses_agreed_manifest_only_after_os_lookup_misses() {
+    fn process_without_its_own_manifest_takes_os_path() {
         let mut decoder = TdhDecoder::new();
         feed_manifest(&mut decoder, TEST_PROVIDER, 10, TEST_MANIFEST.as_bytes(), 1);
 
         let payload = 42i32.to_le_bytes();
-        let os_key = ManifestEventKey { provider: TEST_PROVIDER, id: 6, version: 0 };
-
-        // PID 30 sent no manifest.  The OS lookup runs first (NotFound for
-        // this unregistered provider), then the agreed manifest is used.
-        let unbound = es_record(TEST_PROVIDER, 30, (6, 0, 1, 1), &payload);
-        assert!(!decoder.os_manifest_absent.contains(&os_key));
-        let first = {
-            let e = decoder.decode(&unbound).expect("fallback decode");
-            assert_eq!(e.source, SchemaSourceKind::InbandManifest);
-            assert_eq!(e.event_name, Some("RequestStart"));
-            e.schema_id
-        };
-        assert!(decoder.os_manifest_absent.contains(&os_key), "OS miss memoized");
-
-        // Later events skip the OS lookup and share the bound process's schema.
-        assert_eq!(decoder.decode(&unbound).unwrap().schema_id, first);
         let bound = es_record(TEST_PROVIDER, 10, (6, 0, 1, 1), &payload);
-        assert_eq!(decoder.decode(&bound).unwrap().schema_id, first);
+        assert_eq!(decoder.decode(&bound).unwrap().source, SchemaSourceKind::InbandManifest);
+
+        // PID 30 sent no manifest.  Even though it is the only manifest for
+        // the provider, it isn't used: the OS lookup misses for this
+        // unregistered provider.
+        let unbound = es_record(TEST_PROVIDER, 30, (6, 0, 1, 1), &payload);
+        assert!(matches!(decoder.decode(&unbound), Err(TdhDecodeError::NotFound)));
+    }
+
+    #[test]
+    fn events_sharing_a_template_share_one_compiled_format() {
+        let xml = r#"<events><provider name="P" guid="{369e340b-d54c-5d95-1211-b7a318f16882}">
+<events><event value="1" symbol="A" template="T"/><event value="2" symbol="B" template="T"/></events>
+<templates><template tid="T"><data name="v" inType="win:UInt32"/></template></templates>
+</provider></events>"#;
+
+        let mut decoder = TdhDecoder::new();
+        feed_manifest(&mut decoder, TEST_PROVIDER, 10, xml.as_bytes(), 1);
+
+        let payload = 7u32.to_le_bytes();
+        let decode = |decoder: &mut TdhDecoder, id| {
+            let record = es_record(TEST_PROVIDER, 10, (id, 0, 0, 0), &payload);
+            let e = decoder.decode(&record).unwrap();
+            (e.schema_id, e.event_name.map(str::to_string), e.event_data.format() as *const EventFormat)
+        };
+        let (id_a, name_a, format_a) = decode(&mut decoder, 1);
+        let (id_b, name_b, format_b) = decode(&mut decoder, 2);
+
+        assert_ne!(id_a, id_b, "event identity stays separate");
+        assert_eq!((name_a.as_deref(), name_b.as_deref()), (Some("A"), Some("B")));
+        assert_eq!(format_a, format_b, "one compiled format per template");
+        assert_eq!(decoder.cache.inband_formats.len(), 1);
     }
 
     #[test]

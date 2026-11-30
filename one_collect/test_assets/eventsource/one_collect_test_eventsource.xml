@@ -4,6 +4,7 @@
 <provider name="OneCollect-Test-InbandManifest" guid="{369e340b-d54c-5d95-1211-b7a318f16882}" resourceFileName="OneCollectTest.dll" messageFileName="OneCollectTest.dll" symbol="OneCollectTestInbandManifest">
  <tasks>
   <task name="Request" message="$(string.task_Request)" value="1"/>
+  <task name="SmallEnums" message="$(string.task_SmallEnums)" value="65525"/>
   <task name="Versioned" message="$(string.task_Versioned)" value="65526"/>
   <task name="Ping" message="$(string.task_Ping)" value="65529"/>
   <task name="Blob" message="$(string.task_Blob)" value="65530"/>
@@ -17,6 +18,14 @@
    <map value="0x0" message="$(string.map_TestColor.Red)"/>
    <map value="0x1" message="$(string.map_TestColor.Green)"/>
    <map value="0x2" message="$(string.map_TestColor.Blue)"/>
+  </valueMap>
+  <valueMap name="ByteColor">
+   <map value="0x0" message="$(string.map_ByteColor.Red)"/>
+   <map value="0xc8" message="$(string.map_ByteColor.Blue)"/>
+  </valueMap>
+  <valueMap name="ShortLevel">
+   <map value="0xfffffffffffffffe" message="$(string.map_ShortLevel.Low)"/>
+   <map value="0x12c" message="$(string.map_ShortLevel.High)"/>
   </valueMap>
  </maps>
  <opcodes>
@@ -37,6 +46,7 @@
   <event value="6" version="0" level="win:Informational" symbol="RequestStart" opcode="win:Start" task="Request" template="RequestStartArgs"/>
   <event value="7" version="0" level="win:Informational" symbol="RequestStop" opcode="win:Stop" task="Request" template="RequestStopArgs"/>
   <event value="8" version="2" level="win:Informational" symbol="Versioned" task="Versioned" template="VersionedArgs"/>
+  <event value="9" version="0" level="win:Informational" symbol="SmallEnums" task="SmallEnums" template="SmallEnumsArgs"/>
  </events>
  <templates>
   <template tid="EventSourceMessageArgs">
@@ -82,6 +92,11 @@
   <template tid="VersionedArgs">
    <data name="value" inType="win:Int32"/>
   </template>
+  <template tid="SmallEnumsArgs">
+   <data name="color" inType="win:UInt8" map="ByteColor"/>
+   <data name="level" inType="win:UInt16" map="ShortLevel"/>
+   <data name="after" inType="win:Int32"/>
+  </template>
  </templates>
 </provider>
 </events>
@@ -93,6 +108,10 @@
    <string id="keyword_Session1" value="Session1"/>
    <string id="keyword_Session2" value="Session2"/>
    <string id="keyword_Session3" value="Session3"/>
+   <string id="map_ByteColor.Blue" value="Blue"/>
+   <string id="map_ByteColor.Red" value="Red"/>
+   <string id="map_ShortLevel.High" value="High"/>
+   <string id="map_ShortLevel.Low" value="Low"/>
    <string id="map_TestColor.Blue" value="Blue"/>
    <string id="map_TestColor.Green" value="Green"/>
    <string id="map_TestColor.Red" value="Red"/>
@@ -102,6 +121,7 @@
    <string id="task_Misc" value="Misc"/>
    <string id="task_Ping" value="Ping"/>
    <string id="task_Request" value="Request"/>
+   <string id="task_SmallEnums" value="SmallEnums"/>
    <string id="task_Strings" value="Strings"/>
    <string id="task_Versioned" value="Versioned"/>
   </stringTable>

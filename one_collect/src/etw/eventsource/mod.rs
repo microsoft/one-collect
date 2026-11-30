@@ -17,14 +17,12 @@
 //! ## Per-process binding
 //!
 //! Different processes can run different builds of the same EventSource
-//! (same GUID, different layouts).  Manifests are therefore bound per
-//! `(provider GUID, process ID)`, and interned by content so identical
+//! (same GUID, different layouts), and any process can write manifest chunks
+//! under any provider GUID.  A manifest is therefore bound to the
+//! `(provider GUID, process ID)` that sent it and used only for that
+//! process's events.  Manifests are interned by content, so identical
 //! manifests (the common case) share one [`ManifestId`] and one set of cached
-//! schemas.  When a process has no binding of its own, the provider's manifest
-//! is used only if every bound process agrees on it and the OS has no
-//! registered manifest for the event (any process can emit manifest chunks
-//! under any provider GUID, so a fallback must never override a registered
-//! schema); conflicting manifests are never guessed between.
+//! schemas.
 //!
 //! [`TdhDecoder`]: crate::etw::tdh::TdhDecoder
 
@@ -69,24 +67,6 @@ pub(crate) fn is_manifest_descriptor(id: u16, opcode: u8, task: u16) -> bool {
 /// Identifier of one distinct, interned manifest content.  Never reused.
 pub(crate) type ManifestId = u32;
 
-/// How a payload event's in-band manifest was found.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Resolved {
-    /// The emitting process sent this manifest itself.
-    Bound(ManifestId),
-    /// The emitting process has no manifest of its own; every bound process
-    /// of the provider agrees on this one.
-    Fallback(ManifestId),
-}
-
-impl Resolved {
-    pub(crate) fn manifest(self) -> ManifestId {
-        match self {
-            Self::Bound(id) | Self::Fallback(id) => id,
-        }
-    }
-}
-
 struct Interned {
     guid: Guid,
     hash: u64,
@@ -107,8 +87,6 @@ pub(crate) struct InbandManifestStore {
     manifests: HashMap<ManifestId, Interned, XxBuildHasher>,
     by_hash: HashMap<(Guid, u64), Vec<ManifestId>, XxBuildHasher>,
     by_process: HashMap<(Guid, u32), Binding, XxBuildHasher>,
-    /// Distinct manifests currently bound by at least one process, per GUID.
-    by_provider: HashMap<Guid, Vec<ManifestId>, XxBuildHasher>,
     next_id: ManifestId,
     tick: u64,
     stored_bytes: usize,
@@ -130,20 +108,23 @@ impl InbandManifestStore {
         !self.assembler.is_empty()
     }
 
-    /// Feeds one manifest chunk event; installs the manifest when complete.
+    /// Feeds one manifest chunk event, written at ETW `timestamp`; installs
+    /// the manifest when complete.
     pub(crate) fn ingest_chunk(
         &mut self,
         provider: Guid,
         pid: u32,
         tid: u32,
         user_data: &[u8],
+        timestamp: i64,
         now: Instant,
     ) {
         self.stats.chunks += 1;
 
         let key = StreamKey { provider, pid, tid };
-        let result = self.assembler.add_chunk(key, user_data, now);
+        let result = self.assembler.add_chunk(key, user_data, timestamp, now);
         self.stats.partials_dropped += result.dropped;
+        self.stats.stale_chunks += result.stale;
 
         match result.outcome {
             ChunkOutcome::Pending => {
@@ -154,9 +135,8 @@ impl InbandManifestStore {
                 debug!(pid, tid, bytes = bytes.len(), "EventSource manifest reassembled");
                 self.install(provider, pid, bytes);
             }
-            ChunkOutcome::Rejected(Reject::Orphan) => {
-                self.stats.orphan_chunks += 1;
-                debug!(pid, tid, "EventSource manifest chunk without chunk 0 discarded");
+            ChunkOutcome::Rejected(Reject::Stale) => {
+                debug!(pid, tid, "EventSource manifest chunk from an earlier emission discarded");
             }
             ChunkOutcome::Rejected(Reject::Envelope(error)) => {
                 self.stats.envelope_errors += 1;
@@ -175,44 +155,32 @@ impl InbandManifestStore {
         self.stats.partials_dropped += self.assembler.sweep(now);
     }
 
-    /// Resolves the manifest to use for a payload event, if that manifest
-    /// defines `(id, version)`.
-    ///
-    /// Returns [`Resolved::Bound`] when the emitting process sent the
-    /// manifest itself, or [`Resolved::Fallback`] when the process has no
-    /// binding and every bound process of the provider agrees on one
-    /// manifest.  A fallback must not override an OS-registered manifest:
-    /// any process can emit manifest chunks under any provider GUID.
+    /// Returns the manifest the emitting process sent, if that manifest
+    /// defines `(id, version)`.  Events from other processes never use it.
     pub(crate) fn resolve(
         &mut self,
         provider: Guid,
         pid: u32,
         id: u16,
         version: u8,
-    ) -> Option<Resolved> {
+    ) -> Option<ManifestId> {
         if self.by_process.is_empty() {
             return None;
         }
 
-        let resolved = match self.by_process.get_mut(&(provider, pid)) {
-            Some(binding) => {
-                self.tick += 1;
-                binding.last_used = self.tick;
-                Resolved::Bound(binding.manifest)
-            }
-            None => match self.by_provider.get(&provider).map(Vec::as_slice) {
-                Some([only]) => Resolved::Fallback(*only),
-                _ => return None,
-            },
-        };
+        let binding = self.by_process.get_mut(&(provider, pid))?;
+        self.tick += 1;
+        binding.last_used = self.tick;
+        let manifest = binding.manifest;
 
         self.manifests
-            .get(&resolved.manifest())
+            .get(&manifest)
             .filter(|m| m.manifest.events.contains_key(&(id, version)))
-            .map(|_| resolved)
+            .map(|_| manifest)
     }
 
-    /// Returns the provider name and event definition for a resolved event.
+    /// Returns the provider name and definition of `(id, version)` in
+    /// `manifest`.
     pub(crate) fn event(
         &self,
         manifest: ManifestId,
@@ -310,42 +278,33 @@ impl InbandManifestStore {
             }
         };
 
-        self.incref(id);
-        if let Some(old) = previous {
-            debug!(pid = key.1, old, new = id, "EventSource process rebound to new manifest");
-            self.decref(old, false);
-        }
-    }
-
-    fn incref(&mut self, id: ManifestId) {
         if let Some(m) = self.manifests.get_mut(&id) {
             m.refcount += 1;
-            if m.refcount == 1 {
-                self.by_provider.entry(m.guid).or_default().push(id);
-            }
+        }
+        if let Some(old) = previous {
+            debug!(pid = key.1, old, new = id, "EventSource process rebound to new manifest");
+            self.release(old, false);
         }
     }
 
-    fn decref(&mut self, id: ManifestId, evicting: bool) {
+    /// Drops one binding's reference to `id`, freeing the manifest when no
+    /// binding references it.
+    fn release(&mut self, id: ManifestId, evicting: bool) {
         let Some(m) = self.manifests.get_mut(&id) else { return };
         m.refcount = m.refcount.saturating_sub(1);
-        if m.refcount > 0 {
-            return;
+        if m.refcount == 0 {
+            self.free(id, evicting);
         }
+    }
 
-        let m = self.manifests.remove(&id).expect("present");
+    fn free(&mut self, id: ManifestId, evicting: bool) {
+        let Some(m) = self.manifests.remove(&id) else { return };
         self.stored_bytes -= m.bytes.len();
 
         if let Some(ids) = self.by_hash.get_mut(&(m.guid, m.hash)) {
             ids.retain(|x| *x != id);
             if ids.is_empty() {
                 self.by_hash.remove(&(m.guid, m.hash));
-            }
-        }
-        if let Some(ids) = self.by_provider.get_mut(&m.guid) {
-            ids.retain(|x| *x != id);
-            if ids.is_empty() {
-                self.by_provider.remove(&m.guid);
             }
         }
 
@@ -355,12 +314,12 @@ impl InbandManifestStore {
         self.freed.push(id);
     }
 
-    /// Evicts least-recently-used bindings (never `keep`) until all store
-    /// limits hold.
+    /// Restores the store limits after `keep` was bound.  The binding cap
+    /// evicts least-recently-used bindings.  The distinct-manifest and byte
+    /// caps evict the least-recently-used manifest other than `keep`'s,
+    /// together with all of its bindings, so each eviction frees a manifest.
     fn enforce_caps(&mut self, keep: (Guid, u32)) {
-        while self.by_process.len() > MAX_PROCESS_BINDINGS
-            || self.manifests.len() > MAX_DISTINCT_MANIFESTS
-            || self.stored_bytes > MAX_STORED_MANIFEST_BYTES {
+        while self.by_process.len() > MAX_PROCESS_BINDINGS {
             let victim = self.by_process
                 .iter()
                 .filter(|(k, _)| **k != keep)
@@ -370,12 +329,46 @@ impl InbandManifestStore {
             let Some((key, manifest)) = victim else { break };
             self.by_process.remove(&key);
             self.stats.bindings_evicted += 1;
-            self.decref(manifest, true);
-            self.warn_once(key.0, || warn!(
-                pid = key.1,
-                "EventSource manifest store at capacity; evicting least-recently-used process binding"
-            ));
+            self.warn_capacity(key);
+            self.release(manifest, true);
         }
+
+        let kept = self.by_process.get(&keep).map(|b| b.manifest);
+        while self.manifests.len() > MAX_DISTINCT_MANIFESTS
+            || self.stored_bytes > MAX_STORED_MANIFEST_BYTES {
+            // A manifest is as recent as its most recently used binding.
+            let mut recency: HashMap<ManifestId, u64, XxBuildHasher> = HashMap::default();
+            for binding in self.by_process.values() {
+                if Some(binding.manifest) != kept {
+                    let used = recency.entry(binding.manifest).or_default();
+                    *used = (*used).max(binding.last_used);
+                }
+            }
+
+            let Some(victim) = recency.into_iter().min_by_key(|&(_, used)| used).map(|(id, _)| id)
+            else { break };
+
+            let mut evicted = None;
+            self.by_process.retain(|key, binding| {
+                let keep_binding = binding.manifest != victim;
+                if !keep_binding {
+                    evicted = Some(*key);
+                    self.stats.bindings_evicted += 1;
+                }
+                keep_binding
+            });
+            if let Some(key) = evicted {
+                self.warn_capacity(key);
+            }
+            self.free(victim, true);
+        }
+    }
+
+    fn warn_capacity(&mut self, evicted: (Guid, u32)) {
+        self.warn_once(evicted.0, || warn!(
+            pid = evicted.1,
+            "EventSource manifest store at capacity; evicting least-recently-used manifests"
+        ));
     }
 
     fn warn_once(&mut self, provider: Guid, log: impl FnOnce()) {
@@ -395,7 +388,6 @@ impl InbandManifestStore {
         self.manifests.len()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,11 +395,11 @@ mod tests {
     use manifest::{TEST_MANIFEST, TEST_PROVIDER};
 
     fn install_single_chunk(store: &mut InbandManifestStore, provider: Guid, pid: u32, xml: &str) {
-        store.ingest_chunk(provider, pid, 1, &build_chunk(1, 0, xml.as_bytes()), Instant::now());
+        store.ingest_chunk(provider, pid, 1, &build_chunk(1, 0, xml.as_bytes()), 0, Instant::now());
     }
 
     fn resolve_id(store: &mut InbandManifestStore, provider: Guid, pid: u32, id: u16, version: u8) -> Option<ManifestId> {
-        store.resolve(provider, pid, id, version).map(Resolved::manifest)
+        store.resolve(provider, pid, id, version)
     }
 
     /// A minimal manifest for `TEST_PROVIDER` where event 1 has `field` only.
@@ -438,10 +430,10 @@ mod tests {
         let (b, c) = b.split_at(b.len() / 2);
         let now = Instant::now();
 
-        store.ingest_chunk(TEST_PROVIDER, 10, 1, &build_chunk(3, 0, a), now);
-        store.ingest_chunk(TEST_PROVIDER, 10, 1, &build_chunk(3, 2, c), now);
+        store.ingest_chunk(TEST_PROVIDER, 10, 1, &build_chunk(3, 0, a), 0, now);
+        store.ingest_chunk(TEST_PROVIDER, 10, 1, &build_chunk(3, 2, c), 0, now);
         assert!(resolve_id(&mut store, TEST_PROVIDER, 10, 1, 0).is_none(), "not complete yet");
-        store.ingest_chunk(TEST_PROVIDER, 10, 1, &build_chunk(3, 1, b), now);
+        store.ingest_chunk(TEST_PROVIDER, 10, 1, &build_chunk(3, 1, b), 0, now);
 
         let id = resolve_id(&mut store, TEST_PROVIDER, 10, 1, 0).expect("resolved");
         let (provider_name, def) = store.event(id, 1, 0).unwrap();
@@ -491,18 +483,15 @@ mod tests {
     }
 
     #[test]
-    fn unbound_process_falls_back_only_when_all_agree() {
+    fn unbound_process_never_uses_another_processes_manifest() {
         let mut store = InbandManifestStore::default();
         install_single_chunk(&mut store, TEST_PROVIDER, 1, &variant_manifest("same"));
         install_single_chunk(&mut store, TEST_PROVIDER, 2, &variant_manifest("same"));
 
-        let id = resolve_id(&mut store, TEST_PROVIDER, 99, 1, 0).expect("safe fallback");
-        assert_eq!(field_name(&store, id), "same");
-        assert_eq!(store.resolve(TEST_PROVIDER, 99, 1, 0), Some(Resolved::Fallback(id)));
-        assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0), Some(Resolved::Bound(id)));
-
-        // Another provider's events are never resolved via this fallback.
-        assert!(resolve_id(&mut store, Guid::from_u128(7), 99, 1, 0).is_none());
+        assert!(resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).is_some());
+        // Even when every process that sent a manifest agrees on it.
+        assert!(resolve_id(&mut store, TEST_PROVIDER, 99, 1, 0).is_none());
+        assert!(resolve_id(&mut store, Guid::from_u128(7), 1, 1, 0).is_none());
     }
 
     #[test]
@@ -549,16 +538,19 @@ mod tests {
     }
 
     #[test]
-    fn envelope_and_orphan_errors_are_counted() {
+    fn envelope_errors_and_stale_chunks_are_counted() {
         let mut store = InbandManifestStore::default();
         let now = Instant::now();
-        store.ingest_chunk(TEST_PROVIDER, 1, 1, &[0u8; 4], now);
-        store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(2, 1, b"x"), now);
+        store.ingest_chunk(TEST_PROVIDER, 1, 1, &[0u8; 4], 0, now);
+        // Chunk 1 of an earlier emission, then the next emission's chunk 0.
+        store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(2, 1, b"x"), 5, now);
+        store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(2, 0, b"y"), 10, now);
 
         let stats = store.stats();
-        assert_eq!(stats.chunks, 2);
+        assert_eq!(stats.chunks, 3);
         assert_eq!(stats.envelope_errors, 1);
-        assert_eq!(stats.orphan_chunks, 1);
+        assert_eq!(stats.stale_chunks, 1);
+        assert!(store.has_partials());
         assert!(resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).is_none());
     }
 
@@ -593,5 +585,31 @@ mod tests {
         assert_eq!(store.take_freed().len(), 1);
         // The oldest process (pid 0) lost its binding.
         assert!(!store.by_process.contains_key(&(TEST_PROVIDER, 0)));
+    }
+
+    #[test]
+    fn distinct_manifest_cap_evicts_a_whole_manifest() {
+        let mut store = InbandManifestStore::default();
+        // The least recently used manifest is shared by ten processes.
+        for pid in 0..10 {
+            install_single_chunk(&mut store, TEST_PROVIDER, pid, &variant_manifest("shared"));
+        }
+        for i in 1..MAX_DISTINCT_MANIFESTS as u32 {
+            install_single_chunk(&mut store, TEST_PROVIDER, 100 + i, &variant_manifest(&format!("f{i}")));
+        }
+        assert_eq!(store.manifest_count(), MAX_DISTINCT_MANIFESTS);
+        assert!(store.take_freed().is_empty());
+
+        install_single_chunk(&mut store, TEST_PROVIDER, 100_000, &variant_manifest("newest"));
+
+        // One admission frees the shared manifest with all ten bindings and
+        // leaves every other binding in place.
+        assert_eq!(store.manifest_count(), MAX_DISTINCT_MANIFESTS);
+        assert_eq!(store.take_freed().len(), 1);
+        let stats = store.stats();
+        assert_eq!((stats.manifests_evicted, stats.bindings_evicted), (1, 10));
+        assert_eq!(store.binding_count(), MAX_DISTINCT_MANIFESTS);
+        assert!((0..10).all(|pid| resolve_id(&mut store, TEST_PROVIDER, pid, 1, 0).is_none()));
+        assert!(resolve_id(&mut store, TEST_PROVIDER, 101, 1, 0).is_some());
     }
 }

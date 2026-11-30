@@ -82,6 +82,9 @@ pub(crate) struct FieldDef {
 pub(crate) struct EventDef {
     /// `symbol` (EventSource method name), else `task`, else empty.
     pub(crate) name: String,
+    /// Index of the event's template within its manifest, or `None` for an
+    /// event without a template.
+    pub(crate) template: Option<u32>,
     /// Shared by every event that references the same template, so parsed
     /// size stays proportional to the manifest's size.
     pub(crate) fields: Arc<[FieldDef]>,
@@ -122,6 +125,8 @@ enum TemplateItem {
         in_type: String,
         length: Option<String>,
         count: Option<String>,
+        /// Whether the field has a `map` (EventSource enums do).
+        map: bool,
     },
     Struct {
         name: String,
@@ -170,6 +175,7 @@ struct Attrs {
     in_type: Option<String>,
     length: Option<String>,
     count: Option<String>,
+    map: Option<String>,
 }
 
 fn read_attrs(e: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<Attrs, ManifestError> {
@@ -189,6 +195,7 @@ fn read_attrs(e: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<Attrs, Manif
             b"inType" => &mut attrs.in_type,
             b"length" => &mut attrs.length,
             b"count" => &mut attrs.count,
+            b"map" => &mut attrs.map,
             _ => continue,
         };
 
@@ -257,6 +264,17 @@ fn map_in_type(in_type: &str) -> Option<i32> {
     })
 }
 
+/// Layout of an enum field (one with a `map`).  `ManifestBuilder` declares
+/// an enum by its underlying type, but `EventSource` writes enum arguments
+/// narrower than 32 bits as a 4-byte integer (`EventProvider.EncodeObject`).
+fn enum_kind(in_type: &str) -> FieldKind {
+    match in_type {
+        "win:UInt8" | "win:UInt16" => FieldKind::InType(TDH_INTYPE_UINT32),
+        "win:Int8" | "win:Int16" => FieldKind::InType(TDH_INTYPE_INT32),
+        _ => map_in_type(in_type).map_or(FieldKind::Unsupported, FieldKind::InType),
+    }
+}
+
 /// Resolves a template's raw items into field layouts.
 fn resolve_fields(items: &[TemplateItem]) -> Vec<FieldDef> {
     let mut fields: Vec<FieldDef> = Vec::with_capacity(items.len());
@@ -264,7 +282,7 @@ fn resolve_fields(items: &[TemplateItem]) -> Vec<FieldDef> {
     for item in items {
         let (name, kind) = match item {
             TemplateItem::Struct { name } => (name.clone(), FieldKind::Unsupported),
-            TemplateItem::Data { name, in_type, length, count } => {
+            TemplateItem::Data { name, in_type, length, count, map } => {
                 let kind = if count.is_some() {
                     FieldKind::Unsupported
                 } else if in_type == "win:Binary" {
@@ -293,6 +311,8 @@ fn resolve_fields(items: &[TemplateItem]) -> Vec<FieldDef> {
                     }
                 } else if length.is_some() {
                     FieldKind::Unsupported
+                } else if *map {
+                    enum_kind(in_type)
                 } else {
                     map_in_type(in_type).map_or(FieldKind::Unsupported, FieldKind::InType)
                 };
@@ -324,6 +344,7 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
     let mut raw_events: Vec<RawEvent> = Vec::new();
     let mut templates: HashMap<String, Vec<TemplateItem>> = HashMap::new();
     let mut current_template: Option<(String, Vec<TemplateItem>)> = None;
+    let mut seen_root = false;
 
     loop {
         let event = reader.read_event().map_err(|e| ManifestError::Xml(e.to_string()))?;
@@ -349,8 +370,26 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
                 }
                 break;
             }
+            // A document has one root element and only whitespace,
+            // comments and processing instructions around it.
+            Event::Text(text) if stack.is_empty() => {
+                if !text.iter().all(u8::is_ascii_whitespace) {
+                    return Err(ManifestError::Xml("text outside the root element".into()));
+                }
+                continue;
+            }
+            Event::CData(_) | Event::GeneralRef(_) if stack.is_empty() => {
+                return Err(ManifestError::Xml("text outside the root element".into()));
+            }
             _ => continue,
         };
+
+        if stack.is_empty() {
+            if seen_root {
+                return Err(ManifestError::Xml("more than one root element".into()));
+            }
+            seen_root = true;
+        }
 
         let elem = classify(e.local_name().as_ref());
         let parent = stack.last().copied();
@@ -423,6 +462,7 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
                                 in_type: attrs.in_type.unwrap_or_default(),
                                 length: attrs.length,
                                 count: attrs.count,
+                                map: attrs.map.is_some(),
                             }
                         } else {
                             TemplateItem::Struct { name }
@@ -441,10 +481,11 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
         return Err(ManifestError::NoMatchingProvider);
     };
 
-    // Resolve each template once; events referencing it share the result.
-    // Re-resolving per event would let a small manifest (one wide template
-    // referenced by many events) expand to gigabytes.
-    let mut resolved: HashMap<&str, Arc<[FieldDef]>> = HashMap::with_capacity(templates.len());
+    // Resolve each template once; events referencing it share the result
+    // (and, in the decoder, its compiled format).  Re-resolving per event
+    // would let a small manifest (one wide template referenced by many
+    // events) expand to gigabytes.
+    let mut resolved: HashMap<&str, (u32, Arc<[FieldDef]>)> = HashMap::with_capacity(templates.len());
     let empty: Arc<[FieldDef]> = Arc::from(Vec::new());
 
     let mut events: HashMap<(u16, u8), EventDef, XxBuildHasher> = HashMap::default();
@@ -454,21 +495,23 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
             continue;
         }
 
-        let fields = match raw.template.as_deref() {
+        let (template, fields) = match raw.template.as_deref() {
             // Parameterless EventSource events carry no `template` attribute.
-            None => Arc::clone(&empty),
+            None => (None, Arc::clone(&empty)),
             Some(tid) => match templates.get_key_value(tid) {
-                Some((tid, items)) => Arc::clone(
-                    resolved
+                Some((tid, items)) => {
+                    let next = resolved.len() as u32;
+                    let (index, fields) = resolved
                         .entry(tid.as_str())
-                        .or_insert_with(|| Arc::from(resolve_fields(items))),
-                ),
+                        .or_insert_with(|| (next, Arc::from(resolve_fields(items))));
+                    (Some(*index), Arc::clone(fields))
+                }
                 // Dangling template reference: skip only this event.
                 None => continue,
             },
         };
 
-        events.insert(key, EventDef { name: raw.name, fields });
+        events.insert(key, EventDef { name: raw.name, template, fields });
     }
 
     Ok(ProviderManifest { name, events })
@@ -558,7 +601,7 @@ mod tests {
     fn parses_provider_identity_and_event_count() {
         let m = parse_test_manifest();
         assert_eq!(m.name, "OneCollect-Test-InbandManifest");
-        assert_eq!(m.events.len(), 9);
+        assert_eq!(m.events.len(), 10);
     }
 
     #[test]
@@ -638,6 +681,46 @@ mod tests {
         let format = build_format(fields, false);
         let after = &format.fields()[1];
         assert_eq!((after.location, after.offset, after.size), (LocationType::Static, 0, 0));
+    }
+
+    #[test]
+    fn narrow_enums_are_four_bytes_on_the_wire() {
+        let xml = r#"<events><provider name="P" guid="{00000000-0000-0000-0000-000000000042}">
+<events><event value="1" symbol="One" template="T"/></events>
+<templates><template tid="T">
+ <data name="b" inType="win:UInt8" map="ByteEnum"/>
+ <data name="s" inType="win:Int16" map="ShortEnum"/>
+ <data name="raw" inType="win:UInt8"/>
+ <data name="after" inType="win:Int32"/>
+</template></templates>
+</provider></events>"#;
+
+        let m = parse(xml.as_bytes(), &Guid::from_u128(0x42)).unwrap();
+        let fields = &m.events[&(1, 0)].fields;
+        let kinds: Vec<_> = fields.iter().map(|f| f.kind.clone()).collect();
+        assert_eq!(kinds, vec![
+            FieldKind::InType(TDH_INTYPE_UINT32),
+            FieldKind::InType(TDH_INTYPE_INT32),
+            FieldKind::InType(TDH_INTYPE_UINT8),
+            FieldKind::InType(TDH_INTYPE_INT32),
+        ]);
+
+        let format = build_format(fields, false);
+        let layout: Vec<_> = format.fields().iter().map(|f| (f.offset, f.size)).collect();
+        assert_eq!(layout, vec![(0, 4), (4, 4), (8, 1), (9, 4)]);
+    }
+
+    #[test]
+    fn rejects_multiple_roots_and_text_outside_the_root() {
+        let guid = Guid::from_u128(0x42);
+        let root = r#"<events><provider name="P" guid="{00000000-0000-0000-0000-000000000042}"/></events>"#;
+
+        let ok = format!("<?xml version=\"1.0\"?>\n<!-- c -->\n{root}\n  \n");
+        assert!(parse(ok.as_bytes(), &guid).is_ok());
+
+        for bad in [format!("{root}<other/>"), format!("{root} trailing"), format!("junk {root}")] {
+            assert!(matches!(parse(bad.as_bytes(), &guid), Err(ManifestError::Xml(_))), "{bad}");
+        }
     }
 
     #[test]

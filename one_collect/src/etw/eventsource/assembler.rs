@@ -4,15 +4,17 @@
 //! Reassembly of EventSource in-band manifest chunks.
 //!
 //! The manifest envelope has no emission identifier, so chunk 0 anchors an
-//! emission: it always (re)starts the partial manifest for its stream, which
-//! also covers the sender's `EventTooBig` retry (it halves the chunk size and
-//! restarts at chunk 0 with a new `TotalChunks`).  Chunks `1..N` may then
-//! arrive in any order (tolerating per-CPU buffer reordering in real-time
-//! sessions).  A non-zero chunk with no anchored partial cannot be attributed
-//! to an emission and is discarded.
+//! emission.  A chunk 0 that doesn't fit the stream's partial manifest (a
+//! second chunk 0, or a new `TotalChunks` as in the sender's `EventTooBig`
+//! retry, which halves the chunk size and restarts at chunk 0) starts a new
+//! one.  Real-time sessions can deliver per-CPU buffers out of order, so
+//! chunks may arrive in any order: chunks seen before chunk 0 are buffered
+//! and adopted when it arrives, unless their ETW timestamp shows they were
+//! written before it (they belong to an earlier emission).  A chunk written
+//! before an already received chunk 0 is discarded the same way.
 //!
 //! Memory and lifetime are bounded by per-manifest, global, idle-time and
-//! absolute-age limits.
+//! absolute-age limits, which also cover chunks waiting for chunk 0.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -47,9 +49,10 @@ pub(crate) struct StreamKey {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reject {
     Envelope(EnvelopeError),
-    /// Non-zero chunk with no anchored partial for its stream.
-    Orphan,
-    /// Chunk header disagrees with the anchored emission.
+    /// The chunk predates its stream's chunk 0, so it belongs to an earlier
+    /// emission.
+    Stale,
+    /// Chunk header disagrees with the stream's partial manifest.
     HeaderMismatch,
     /// The chunk's slot was already filled.
     Duplicate,
@@ -71,21 +74,81 @@ pub(crate) struct AddResult {
     /// Partial manifests abandoned while handling this chunk (restarted,
     /// rejected, expired, or evicted).
     pub(crate) dropped: u64,
+    /// Chunks discarded because they predate their stream's chunk 0,
+    /// including this one when the outcome is [`Reject::Stale`].
+    pub(crate) stale: u64,
+}
+
+/// One received chunk and the ETW timestamp of the event that carried it.
+struct Chunk {
+    timestamp: i64,
+    bytes: Box<[u8]>,
 }
 
 struct Partial {
     header: ManifestEnvelope,
-    chunks: Vec<Option<Box<[u8]>>>,
+    chunks: Vec<Option<Chunk>>,
     received: u16,
     bytes: usize,
-    anchored_at: Instant,
+    started_at: Instant,
     last_update: Instant,
 }
 
 impl Partial {
+    fn new(header: ManifestEnvelope, now: Instant) -> Self {
+        Self {
+            header,
+            chunks: (0..header.total_chunks).map(|_| None).collect(),
+            received: 0,
+            bytes: 0,
+            started_at: now,
+            last_update: now,
+        }
+    }
+
+    /// ETW timestamp of chunk 0, once it has arrived.
+    fn anchor(&self) -> Option<i64> {
+        self.chunks[0].as_ref().map(|c| c.timestamp)
+    }
+
+    fn insert(&mut self, slot: usize, chunk: Chunk, now: Instant) {
+        self.bytes += chunk.bytes.len();
+        self.received += 1;
+        self.last_update = now;
+        self.chunks[slot] = Some(chunk);
+    }
+
+    /// Drops chunks written before `timestamp`.  Returns how many chunks and
+    /// bytes were dropped.
+    fn discard_older_than(&mut self, timestamp: i64) -> (u64, usize) {
+        let mut count = 0u16;
+        let mut bytes = 0;
+        for slot in &mut self.chunks {
+            if slot.as_ref().is_some_and(|c| c.timestamp < timestamp) {
+                bytes += slot.take().map_or(0, |c| c.bytes.len());
+                count += 1;
+            }
+        }
+        self.received -= count;
+        self.bytes -= bytes;
+        (u64::from(count), bytes)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received == self.header.total_chunks
+    }
+
+    fn into_manifest(self) -> Vec<u8> {
+        let mut manifest = Vec::with_capacity(self.bytes);
+        for chunk in self.chunks.into_iter().flatten() {
+            manifest.extend_from_slice(&chunk.bytes);
+        }
+        manifest
+    }
+
     fn is_stale(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_update) > PARTIAL_IDLE_TTL
-            || now.saturating_duration_since(self.anchored_at) > PARTIAL_MAX_AGE
+            || now.saturating_duration_since(self.started_at) > PARTIAL_MAX_AGE
     }
 }
 
@@ -100,104 +163,85 @@ impl Assembler {
         self.partials.is_empty()
     }
 
-    /// Feeds one manifest event payload (envelope + chunk bytes).
+    /// Feeds one manifest event payload (envelope + chunk bytes) carried by
+    /// an event with ETW timestamp `timestamp`.
     pub(crate) fn add_chunk(
         &mut self,
         key: StreamKey,
         user_data: &[u8],
+        timestamp: i64,
         now: Instant,
     ) -> AddResult {
         let mut dropped = self.sweep(now);
+        let mut stale = 0;
 
-        let reject = |this: &mut Self, dropped: &mut u64, reason: Reject| {
-            if this.remove(&key) {
-                *dropped += 1;
-            }
-            ChunkOutcome::Rejected(reason)
-        };
-
-        let (env, chunk) = match envelope::parse(user_data) {
+        let (env, data) = match envelope::parse(user_data) {
             Ok(parsed) => parsed,
-            Err(e) => {
-                let outcome = reject(self, &mut dropped, Reject::Envelope(e));
-                return AddResult { outcome, dropped };
-            }
+            Err(e) => return self.reject(&key, dropped, stale, Reject::Envelope(e)),
         };
 
-        if env.total_chunks > MAX_TOTAL_CHUNKS || chunk.len() > MAX_MANIFEST_BYTES {
-            let outcome = reject(self, &mut dropped, Reject::TooLarge);
-            return AddResult { outcome, dropped };
+        if env.total_chunks > MAX_TOTAL_CHUNKS || data.len() > MAX_MANIFEST_BYTES {
+            return self.reject(&key, dropped, stale, Reject::TooLarge);
+        }
+
+        // A chunk 0 that doesn't fit the stream's partial (a second chunk 0,
+        // or a new header such as the EventTooBig retry's) starts a new
+        // emission.
+        let restart = env.chunk_number == 0 && self.partials.get(&key).is_some_and(|p| {
+            p.anchor().is_some() || !p.header.same_header(&env)
+        });
+        if restart && self.remove(&key) {
+            dropped += 1;
+        }
+
+        if env.total_chunks == 1 {
+            return AddResult { outcome: ChunkOutcome::Complete(data.to_vec()), dropped, stale };
+        }
+
+        let partial = self.partials.entry(key).or_insert_with(|| Partial::new(env, now));
+
+        if !partial.header.same_header(&env) {
+            return self.reject(&key, dropped, stale, Reject::HeaderMismatch);
         }
 
         if env.chunk_number == 0 {
-            if self.remove(&key) {
-                dropped += 1;
-            }
-
-            if env.total_chunks == 1 {
-                return AddResult { outcome: ChunkOutcome::Complete(chunk.to_vec()), dropped };
-            }
-
-            let mut chunks: Vec<Option<Box<[u8]>>> =
-                (0..env.total_chunks).map(|_| None).collect();
-            chunks[0] = Some(chunk.into());
-
-            self.total_bytes += chunk.len();
-            self.partials.insert(key, Partial {
-                header: env,
-                chunks,
-                received: 1,
-                bytes: chunk.len(),
-                anchored_at: now,
-                last_update: now,
-            });
-
-            dropped += self.enforce_caps(&key);
-            return AddResult { outcome: ChunkOutcome::Pending, dropped };
+            // Chunks buffered before chunk 0 but written before it belong to
+            // an earlier emission.
+            let (count, bytes) = partial.discard_older_than(timestamp);
+            stale += count;
+            self.total_bytes -= bytes;
+        } else if partial.anchor().is_some_and(|anchor| timestamp < anchor) {
+            let outcome = ChunkOutcome::Rejected(Reject::Stale);
+            return AddResult { outcome, dropped, stale: stale + 1 };
         }
 
-        let Some(partial) = self.partials.get_mut(&key) else {
-            return AddResult { outcome: ChunkOutcome::Rejected(Reject::Orphan), dropped };
-        };
-
-        if !partial.header.same_header(&env) {
-            let outcome = reject(self, &mut dropped, Reject::HeaderMismatch);
-            return AddResult { outcome, dropped };
-        }
-
-        let slot = env.chunk_number as usize;
+        let slot = usize::from(env.chunk_number);
         if partial.chunks[slot].is_some() {
-            let outcome = reject(self, &mut dropped, Reject::Duplicate);
-            return AddResult { outcome, dropped };
+            return self.reject(&key, dropped, stale, Reject::Duplicate);
         }
 
-        if partial.bytes + chunk.len() > MAX_MANIFEST_BYTES {
-            let outcome = reject(self, &mut dropped, Reject::TooLarge);
-            return AddResult { outcome, dropped };
+        if partial.bytes + data.len() > MAX_MANIFEST_BYTES {
+            return self.reject(&key, dropped, stale, Reject::TooLarge);
         }
 
-        partial.chunks[slot] = Some(chunk.into());
-        partial.received += 1;
-        partial.bytes += chunk.len();
-        partial.last_update = now;
-        self.total_bytes += chunk.len();
+        partial.insert(slot, Chunk { timestamp, bytes: data.into() }, now);
+        self.total_bytes += data.len();
 
-        if partial.received == partial.header.total_chunks {
+        if partial.is_complete() {
             let partial = self.partials.remove(&key).expect("partial present");
             self.total_bytes -= partial.bytes;
-
-            let mut manifest = Vec::with_capacity(partial.bytes);
-            for chunk in partial.chunks.into_iter().flatten() {
-                manifest.extend_from_slice(&chunk);
-            }
-
-            return AddResult { outcome: ChunkOutcome::Complete(manifest), dropped };
+            return AddResult { outcome: ChunkOutcome::Complete(partial.into_manifest()), dropped, stale };
         }
 
         dropped += self.enforce_caps(&key);
-        AddResult { outcome: ChunkOutcome::Pending, dropped }
+        AddResult { outcome: ChunkOutcome::Pending, dropped, stale }
     }
 
+    /// Abandons `key`'s partial manifest, if any, and rejects the chunk.
+    fn reject(&mut self, key: &StreamKey, dropped: u64, stale: u64, reason: Reject) -> AddResult {
+        let dropped = dropped + u64::from(self.remove(key));
+        AddResult { outcome: ChunkOutcome::Rejected(reason), dropped, stale }
+    }
     /// Drops partials that exceeded the idle TTL or absolute max age.
     /// Returns the number dropped.
     pub(crate) fn sweep(&mut self, now: Instant) -> u64 {
@@ -273,6 +317,11 @@ mod tests {
         StreamKey { provider: Guid::from_u128(0xABCD), pid, tid }
     }
 
+    /// Adds a chunk written at ETW timestamp 0.
+    fn add(a: &mut Assembler, key: StreamKey, data: &[u8], now: Instant) -> AddResult {
+        a.add_chunk(key, data, 0, now)
+    }
+
     fn complete(r: AddResult) -> Vec<u8> {
         match r.outcome {
             ChunkOutcome::Complete(bytes) => bytes,
@@ -296,32 +345,55 @@ mod tests {
     fn single_chunk_completes_immediately() {
         let mut a = Assembler::default();
         let now = Instant::now();
-        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(1, 0, b"abc"), now)), b"abc");
+        assert_eq!(complete(add(&mut a, key(1, 1), &build_chunk(1, 0, b"abc"), now)), b"abc");
         assert!(a.is_empty());
     }
 
     #[test]
-    fn in_order_and_reverse_order_after_anchor() {
+    fn chunks_complete_in_any_order() {
         let now = Instant::now();
 
         let mut a = Assembler::default();
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), now));
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"bb"), now));
-        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"cc"), now)), b"aabbcc");
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 1, b"bb"), now));
+        assert_eq!(complete(add(&mut a, key(1, 1), &build_chunk(3, 2, b"cc"), now)), b"aabbcc");
         assert_eq!(a.total_bytes(), 0);
 
         let mut a = Assembler::default();
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), now));
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"cc"), now));
-        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"bb"), now)), b"aabbcc");
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 2, b"cc"), now));
+        assert_eq!(complete(add(&mut a, key(1, 1), &build_chunk(3, 1, b"bb"), now)), b"aabbcc");
+
+        // Chunks delivered before chunk 0 are buffered and adopted.
+        let mut a = Assembler::default();
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 2, b"cc"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 1, b"bb"), now));
+        let r = add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now);
+        assert_eq!((r.dropped, r.stale), (0, 0));
+        assert_eq!(complete(r), b"aabbcc");
+        assert_eq!(a.total_bytes(), 0);
     }
 
     #[test]
-    fn orphan_nonzero_chunk_is_discarded() {
-        let mut a = Assembler::default();
+    fn chunks_older_than_chunk_zero_are_discarded() {
         let now = Instant::now();
-        assert_eq!(rejected(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"bb"), now)), Reject::Orphan);
-        assert!(a.is_empty());
+        let mut a = Assembler::default();
+
+        // Chunk 1 of an earlier emission (its chunk 0 was lost) is buffered,
+        // then dropped when the next emission's chunk 0 shows it is older.
+        pending(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"old"), 5, now));
+        let r = a.add_chunk(key(1, 1), &build_chunk(2, 0, b"aa"), 10, now);
+        assert_eq!(r.stale, 1);
+        pending(r);
+        assert_eq!(a.total_bytes(), 2);
+
+        // A late chunk from the earlier emission is rejected without
+        // abandoning the partial.
+        let r = a.add_chunk(key(1, 1), &build_chunk(2, 1, b"old"), 6, now);
+        assert_eq!((r.dropped, r.stale), (0, 1));
+        assert_eq!(rejected(r), Reject::Stale);
+
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"bb"), 11, now)), b"aabb");
     }
 
     #[test]
@@ -330,13 +402,13 @@ mod tests {
         let now = Instant::now();
         let other_provider = StreamKey { provider: Guid::from_u128(0x1234), pid: 1, tid: 1 };
 
-        pending(a.add_chunk(key(1, 1), &build_chunk(2, 0, b"A0"), now));
-        pending(a.add_chunk(key(1, 2), &build_chunk(2, 0, b"B0"), now));
-        pending(a.add_chunk(other_provider, &build_chunk(2, 0, b"C0"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(2, 0, b"A0"), now));
+        pending(add(&mut a, key(1, 2), &build_chunk(2, 0, b"B0"), now));
+        pending(add(&mut a, other_provider, &build_chunk(2, 0, b"C0"), now));
 
-        assert_eq!(complete(a.add_chunk(key(1, 2), &build_chunk(2, 1, b"B1"), now)), b"B0B1");
-        assert_eq!(complete(a.add_chunk(other_provider, &build_chunk(2, 1, b"C1"), now)), b"C0C1");
-        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"A1"), now)), b"A0A1");
+        assert_eq!(complete(add(&mut a, key(1, 2), &build_chunk(2, 1, b"B1"), now)), b"B0B1");
+        assert_eq!(complete(add(&mut a, other_provider, &build_chunk(2, 1, b"C1"), now)), b"C0C1");
+        assert_eq!(complete(add(&mut a, key(1, 1), &build_chunk(2, 1, b"A1"), now)), b"A0A1");
     }
 
     #[test]
@@ -345,14 +417,21 @@ mod tests {
         // then a restart with smaller chunks (3 total).
         let mut a = Assembler::default();
         let now = Instant::now();
-        pending(a.add_chunk(key(1, 1), &build_chunk(2, 0, b"xxxx"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(2, 0, b"xxxx"), now));
 
-        let r = a.add_chunk(key(1, 1), &build_chunk(3, 0, b"ab"), now);
+        let r = add(&mut a, key(1, 1), &build_chunk(3, 0, b"ab"), now);
         assert_eq!(r.dropped, 1, "restart abandons the previous partial");
         pending(r);
 
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"cd"), now));
-        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"ef"), now)), b"abcdef");
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 1, b"cd"), now));
+        assert_eq!(complete(add(&mut a, key(1, 1), &build_chunk(3, 2, b"ef"), now)), b"abcdef");
+
+        // A second chunk 0 with the same header also restarts.
+        pending(add(&mut a, key(1, 1), &build_chunk(2, 0, b"x"), now));
+        let r = add(&mut a, key(1, 1), &build_chunk(2, 0, b"a"), now);
+        assert_eq!(r.dropped, 1);
+        pending(r);
+        assert_eq!(complete(add(&mut a, key(1, 1), &build_chunk(2, 1, b"b"), now)), b"ab");
     }
 
     #[test]
@@ -360,16 +439,22 @@ mod tests {
         let now = Instant::now();
 
         let mut a = Assembler::default();
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), now));
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"bb"), now));
-        let r = a.add_chunk(key(1, 1), &build_chunk(3, 1, b"bb"), now);
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 1, b"bb"), now));
+        let r = add(&mut a, key(1, 1), &build_chunk(3, 1, b"bb"), now);
         assert_eq!(r.dropped, 1);
         assert_eq!(rejected(r), Reject::Duplicate);
         assert!(a.is_empty());
 
+        // Two buffered copies of a chunk can't be attributed to one emission.
         let mut a = Assembler::default();
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), now));
-        assert_eq!(rejected(a.add_chunk(key(1, 1), &build_chunk(4, 1, b"bb"), now)), Reject::HeaderMismatch);
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 2, b"cc"), now));
+        assert_eq!(rejected(add(&mut a, key(1, 1), &build_chunk(3, 2, b"cc"), now)), Reject::Duplicate);
+        assert!(a.is_empty());
+
+        let mut a = Assembler::default();
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now));
+        assert_eq!(rejected(add(&mut a, key(1, 1), &build_chunk(4, 1, b"bb"), now)), Reject::HeaderMismatch);
         assert!(a.is_empty());
     }
 
@@ -377,11 +462,11 @@ mod tests {
     fn invalid_envelope_drops_stream_partial() {
         let mut a = Assembler::default();
         let now = Instant::now();
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), now));
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now));
 
         let mut bad = build_chunk(3, 1, b"bb");
         bad[3] = 0;
-        let r = a.add_chunk(key(1, 1), &bad, now);
+        let r = add(&mut a, key(1, 1), &bad, now);
         assert_eq!(r.dropped, 1);
         assert_eq!(rejected(r), Reject::Envelope(EnvelopeError::BadMagic));
         assert!(a.is_empty());
@@ -392,13 +477,13 @@ mod tests {
         let mut a = Assembler::default();
         let now = Instant::now();
         assert_eq!(
-            rejected(a.add_chunk(key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS + 1, 0, b"a"), now)),
+            rejected(add(&mut a, key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS + 1, 0, b"a"), now)),
             Reject::TooLarge
         );
 
         let half = vec![b'x'; MAX_MANIFEST_BYTES / 2 + 1];
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, &half), now));
-        assert_eq!(rejected(a.add_chunk(key(1, 1), &build_chunk(3, 1, &half), now)), Reject::TooLarge);
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, &half), now));
+        assert_eq!(rejected(add(&mut a, key(1, 1), &build_chunk(3, 1, &half), now)), Reject::TooLarge);
         assert!(a.is_empty());
         assert_eq!(a.total_bytes(), 0);
     }
@@ -408,27 +493,32 @@ mod tests {
         let start = Instant::now();
 
         let mut a = Assembler::default();
-        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), start));
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), start));
         assert_eq!(a.sweep(start + PARTIAL_IDLE_TTL), 0);
         assert_eq!(a.sweep(start + PARTIAL_IDLE_TTL + Duration::from_millis(1)), 1);
         assert_eq!(a.total_bytes(), 0);
 
-        // A trickling stream stays within the idle TTL but hits the max age.
+        // Chunks waiting for chunk 0 expire the same way.
+        pending(add(&mut a, key(1, 1), &build_chunk(3, 2, b"cc"), start));
+        assert_eq!(a.sweep(start + PARTIAL_IDLE_TTL + Duration::from_millis(1)), 1);
+        assert!(a.is_empty());
+
+        // A trickling stream stays within the idle TTL but hits the max age;
+        // the chunk that arrives after it starts a new partial.
         let mut a = Assembler::default();
-        pending(a.add_chunk(key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS, 0, b"a"), start));
+        pending(add(&mut a, key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS, 0, b"a"), start));
         let mut t = start;
         let mut n = 1;
         while t.saturating_duration_since(start) <= PARTIAL_MAX_AGE {
             t += Duration::from_secs(5);
-            let r = a.add_chunk(key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS, n, b"a"), t);
+            let r = add(&mut a, key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS, n, b"a"), t);
             n += 1;
-            if t.saturating_duration_since(start) > PARTIAL_MAX_AGE {
-                assert_eq!(r.dropped, 1, "partial expired at max age");
-                assert_eq!(rejected(r), Reject::Orphan);
-            } else {
-                pending(r);
-            }
+            let expired = t.saturating_duration_since(start) > PARTIAL_MAX_AGE;
+            assert_eq!(r.dropped, u64::from(expired));
+            pending(r);
         }
+        assert_eq!(a.len(), 1);
+        assert_eq!(a.total_bytes(), 1);
     }
 
     #[test]
@@ -437,20 +527,19 @@ mod tests {
         let mut a = Assembler::default();
 
         for i in 0..MAX_PARTIALS as u32 {
-            let r = a.add_chunk(key(i, 0), &build_chunk(2, 0, b"a"), start + Duration::from_millis(i as u64));
+            let r = add(&mut a, key(i, 0), &build_chunk(2, 0, b"a"), start + Duration::from_millis(i as u64));
             assert_eq!(r.dropped, 0);
         }
 
-        let r = a.add_chunk(key(999, 0), &build_chunk(2, 0, b"a"), start + Duration::from_secs(1));
+        let later = start + Duration::from_secs(1);
+        let r = add(&mut a, key(999, 0), &build_chunk(2, 0, b"a"), later);
         assert_eq!(r.dropped, 1);
         assert_eq!(a.len(), MAX_PARTIALS);
 
-        // The oldest (pid 0) was evicted; its next chunk is now an orphan.
-        assert_eq!(
-            rejected(a.add_chunk(key(0, 0), &build_chunk(2, 1, b"b"), start + Duration::from_secs(1))),
-            Reject::Orphan
-        );
+        // The oldest (pid 0) was evicted with its chunk 0, so its next chunk
+        // waits for a chunk 0 that won't come.
+        pending(add(&mut a, key(0, 0), &build_chunk(2, 1, b"b"), later));
         // The newest survives.
-        assert_eq!(complete(a.add_chunk(key(999, 0), &build_chunk(2, 1, b"b"), start + Duration::from_secs(1))), b"ab");
+        assert_eq!(complete(add(&mut a, key(999, 0), &build_chunk(2, 1, b"b"), later)), b"ab");
     }
 }
