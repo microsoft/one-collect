@@ -98,6 +98,12 @@
 //! provider GUID, so events from other processes take the OS-registered path.
 //! Ingestion problems never fail the stream; they are counted in
 //! [`TdhDecoder::inband_manifest_stats`].
+//!
+//! Enum fields narrower than 32 bits are read as 4 bytes, the layout
+//! `EventSource`'s `WriteEvent` overloads produce.  A provider that writes
+//! one at its declared width through `WriteEventCore` is decoded incorrectly
+//! from that field on, because the manifest doesn't record how an event was
+//! written.
 
 use super::abi::{EVENT_HEADER_EXT_TYPE_PROV_TRAITS, EVENT_RECORD, EventRecordExt};
 use super::eventsource::{self, InbandManifestStore, ManifestId};
@@ -277,6 +283,12 @@ pub struct InbandManifestStats {
     /// chunk 0, so they belong to an earlier emission (whose chunk 0 was
     /// lost or arrived before collection started).
     pub stale_chunks: u64,
+    /// Chunks rejected because their manifest would exceed the size or
+    /// chunk-count limits.
+    pub oversized_chunks: u64,
+    /// Complete manifests ignored because their process had already bound a
+    /// manifest emitted later (ETW delivered the older emission last).
+    pub stale_manifests: u64,
     /// Partial manifests abandoned (restarted, duplicate or mismatched chunk,
     /// too large, expired, or evicted).  Chunks still waiting for chunk 0
     /// when their partial expires count here.

@@ -265,8 +265,12 @@ fn map_in_type(in_type: &str) -> Option<i32> {
 }
 
 /// Layout of an enum field (one with a `map`).  `ManifestBuilder` declares
-/// an enum by its underlying type, but `EventSource` writes enum arguments
-/// narrower than 32 bits as a 4-byte integer (`EventProvider.EncodeObject`).
+/// an enum by its underlying type, but `EventSource`'s `WriteEvent`
+/// overloads box their arguments, and boxed enums narrower than 32 bits are
+/// written as a 4-byte integer (`EventProvider.EncodeObject`).  That is the
+/// supported layout.  The manifest doesn't say how an event was written, so
+/// a provider that writes such an enum at its declared width through
+/// `WriteEventCore` is decoded incorrectly from that field on.
 fn enum_kind(in_type: &str) -> FieldKind {
     match in_type {
         "win:UInt8" | "win:UInt16" => FieldKind::InType(TDH_INTYPE_UINT32),

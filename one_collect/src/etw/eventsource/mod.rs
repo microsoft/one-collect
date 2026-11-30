@@ -20,7 +20,10 @@
 //! (same GUID, different layouts), and any process can write manifest chunks
 //! under any provider GUID.  A manifest is therefore bound to the
 //! `(provider GUID, process ID)` that sent it and used only for that
-//! process's events.  Manifests are interned by content, so identical
+//! process's events.  A process's binding moves only to a manifest whose
+//! chunk 0 was written later than the bound one's, so a disposed
+//! EventSource's final re-send can't replace its successor's manifest even
+//! if ETW delivers it last.  Manifests are interned by content, so identical
 //! manifests (the common case) share one [`ManifestId`] and one set of cached
 //! schemas.
 //!
@@ -79,6 +82,10 @@ struct Interned {
 struct Binding {
     manifest: ManifestId,
     last_used: u64,
+    /// ETW timestamp of the newest emission of `manifest` seen from this
+    /// process.  A manifest emitted earlier never replaces the binding, even
+    /// if it finishes assembling later.
+    emitted_at: i64,
 }
 
 #[derive(Default)]
@@ -130,10 +137,10 @@ impl InbandManifestStore {
             ChunkOutcome::Pending => {
                 trace!(pid, tid, "EventSource manifest chunk accepted");
             }
-            ChunkOutcome::Complete(bytes) => {
+            ChunkOutcome::Complete { manifest, emitted_at } => {
                 self.stats.manifests_completed += 1;
-                debug!(pid, tid, bytes = bytes.len(), "EventSource manifest reassembled");
-                self.install(provider, pid, bytes);
+                debug!(pid, tid, bytes = manifest.len(), "EventSource manifest reassembled");
+                self.install(provider, pid, manifest, emitted_at);
             }
             ChunkOutcome::Rejected(Reject::Stale) => {
                 debug!(pid, tid, "EventSource manifest chunk from an earlier emission discarded");
@@ -142,9 +149,13 @@ impl InbandManifestStore {
                 self.stats.envelope_errors += 1;
                 self.warn_once(provider, || warn!(pid, tid, ?error, "invalid EventSource manifest envelope"));
             }
+            ChunkOutcome::Rejected(Reject::TooLarge) => {
+                self.stats.oversized_chunks += 1;
+                self.warn_once(provider, || warn!(pid, tid, "EventSource manifest exceeds the size limits"));
+            }
             ChunkOutcome::Rejected(reason) => {
-                // Duplicate / HeaderMismatch / TooLarge: the partial was
-                // abandoned and is already counted in `partials_dropped`.
+                // Duplicate / HeaderMismatch: the partial was abandoned and
+                // is already counted in `partials_dropped`.
                 self.warn_once(provider, || warn!(pid, tid, ?reason, "EventSource manifest assembly dropped"));
             }
         }
@@ -197,17 +208,25 @@ impl InbandManifestStore {
         std::mem::take(&mut self.freed)
     }
 
-    fn install(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>) {
+    fn install(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, emitted_at: i64) {
+        // An emission older than the process's bound one finished late
+        // (ETW delivered its chunks after the newer emission's).
+        if self.by_process.get(&(provider, pid)).is_some_and(|b| b.emitted_at > emitted_at) {
+            self.stats.stale_manifests += 1;
+            debug!(pid, "older EventSource manifest emission ignored");
+            return;
+        }
+
         let mut hasher = XxHash64::with_seed(0);
         hasher.write(&bytes);
         let hash = hasher.finish();
-        self.install_hashed(provider, pid, bytes, hash);
+        self.install_hashed(provider, pid, bytes, hash, emitted_at);
     }
 
     /// Interns `bytes` (by hash, confirmed by byte equality) and binds the
     /// emitting process to it.  Split from [`Self::install`] so tests can
     /// force hash collisions.
-    fn install_hashed(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, hash: u64) {
+    fn install_hashed(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, hash: u64, emitted_at: i64) {
         let existing = self.by_hash
             .get(&(provider, hash))
             .and_then(|ids| ids.iter().copied().find(|id| {
@@ -253,27 +272,29 @@ impl InbandManifestStore {
             }
         };
 
-        self.bind((provider, pid), id);
+        self.bind((provider, pid), id, emitted_at);
         self.enforce_caps((provider, pid));
     }
 
-    fn bind(&mut self, key: (Guid, u32), id: ManifestId) {
+    fn bind(&mut self, key: (Guid, u32), id: ManifestId, emitted_at: i64) {
         self.tick += 1;
         let tick = self.tick;
 
         let previous = match self.by_process.get_mut(&key) {
             Some(binding) if binding.manifest == id => {
                 binding.last_used = tick;
+                binding.emitted_at = binding.emitted_at.max(emitted_at);
                 return;
             }
             Some(binding) => {
                 let old = binding.manifest;
                 binding.manifest = id;
                 binding.last_used = tick;
+                binding.emitted_at = emitted_at;
                 Some(old)
             }
             None => {
-                self.by_process.insert(key, Binding { manifest: id, last_used: tick });
+                self.by_process.insert(key, Binding { manifest: id, last_used: tick, emitted_at });
                 None
             }
         };
@@ -515,8 +536,8 @@ mod tests {
     #[test]
     fn hash_collision_is_resolved_by_byte_comparison() {
         let mut store = InbandManifestStore::default();
-        store.install_hashed(TEST_PROVIDER, 1, variant_manifest("a").into_bytes(), 42);
-        store.install_hashed(TEST_PROVIDER, 2, variant_manifest("b").into_bytes(), 42);
+        store.install_hashed(TEST_PROVIDER, 1, variant_manifest("a").into_bytes(), 42, 0);
+        store.install_hashed(TEST_PROVIDER, 2, variant_manifest("b").into_bytes(), 42, 0);
 
         let a = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
         let b = resolve_id(&mut store, TEST_PROVIDER, 2, 1, 0).unwrap();
@@ -552,6 +573,47 @@ mod tests {
         assert_eq!(stats.stale_chunks, 1);
         assert!(store.has_partials());
         assert!(resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).is_none());
+    }
+
+    #[test]
+    fn oversized_first_chunk_is_counted() {
+        let mut store = InbandManifestStore::default();
+        let chunk = build_chunk(assembler::MAX_TOTAL_CHUNKS + 1, 0, b"x");
+        store.ingest_chunk(TEST_PROVIDER, 1, 1, &chunk, 0, Instant::now());
+
+        let stats = store.stats();
+        assert_eq!((stats.chunks, stats.oversized_chunks, stats.partials_dropped), (1, 1, 0));
+        assert!(!store.has_partials());
+    }
+
+    #[test]
+    fn older_manifest_completing_late_does_not_replace_a_newer_binding() {
+        let mut store = InbandManifestStore::default();
+        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
+            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
+        };
+
+        // The replacement EventSource's manifest (written at 20) completes
+        // before the disposed one's final re-send (written at 10).
+        emit(&mut store, &variant_manifest("new"), 20);
+        emit(&mut store, &variant_manifest("old"), 10);
+        let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
+        assert_eq!(field_name(&store, id), "new");
+        assert_eq!(store.stats().stale_manifests, 1);
+        assert_eq!(store.stats().manifests_interned, 1, "the older manifest isn't parsed");
+
+        // An identical re-send advances the binding's emission time, so an
+        // emission between the two still can't replace it.
+        emit(&mut store, &variant_manifest("new"), 30);
+        emit(&mut store, &variant_manifest("old"), 25);
+        let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
+        assert_eq!(field_name(&store, id), "new");
+        assert_eq!(store.stats().stale_manifests, 2);
+
+        // A newer emission does replace it.
+        emit(&mut store, &variant_manifest("newer"), 40);
+        let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
+        assert_eq!(field_name(&store, id), "newer");
     }
 
     #[test]

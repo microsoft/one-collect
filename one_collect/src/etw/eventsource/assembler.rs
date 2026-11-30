@@ -7,11 +7,13 @@
 //! emission.  A chunk 0 that doesn't fit the stream's partial manifest (a
 //! second chunk 0, or a new `TotalChunks` as in the sender's `EventTooBig`
 //! retry, which halves the chunk size and restarts at chunk 0) starts a new
-//! one.  Real-time sessions can deliver per-CPU buffers out of order, so
-//! chunks may arrive in any order: chunks seen before chunk 0 are buffered
-//! and adopted when it arrives, unless their ETW timestamp shows they were
-//! written before it (they belong to an earlier emission).  A chunk written
-//! before an already received chunk 0 is discarded the same way.
+//! one, keeping any of its chunks that arrived ahead of it; a chunk 0 written
+//! before the partial's own emission is discarded instead.  Real-time
+//! sessions can deliver per-CPU buffers out of order, so chunks may arrive in
+//! any order: chunks seen before chunk 0 are buffered and adopted when it
+//! arrives, unless their ETW timestamp shows they were written before it
+//! (they belong to an earlier emission).  A chunk written before an already
+//! received chunk 0 is discarded the same way.
 //!
 //! Memory and lifetime are bounded by per-manifest, global, idle-time and
 //! absolute-age limits, which also cover chunks waiting for chunk 0.
@@ -63,8 +65,9 @@ pub(crate) enum Reject {
 pub(crate) enum ChunkOutcome {
     /// Chunk stored; more chunks are needed.
     Pending,
-    /// All chunks received; the concatenated manifest bytes.
-    Complete(Vec<u8>),
+    /// All chunks received: the concatenated manifest bytes and the ETW
+    /// timestamp of the emission's chunk 0.
+    Complete { manifest: Vec<u8>, emitted_at: i64 },
     Rejected(Reject),
 }
 
@@ -109,6 +112,17 @@ impl Partial {
     /// ETW timestamp of chunk 0, once it has arrived.
     fn anchor(&self) -> Option<i64> {
         self.chunks[0].as_ref().map(|c| c.timestamp)
+    }
+
+    /// Whether a chunk 0 with header `env` written at `timestamp` belongs to
+    /// an earlier emission than this partial: its own chunk 0 was written
+    /// later, or it holds chunks of a different emission written later.
+    fn is_newer_than(&self, env: &ManifestEnvelope, timestamp: i64) -> bool {
+        match self.anchor() {
+            Some(anchor) => anchor > timestamp,
+            None => !self.header.same_header(env)
+                && self.chunks.iter().flatten().any(|c| c.timestamp >= timestamp),
+        }
     }
 
     fn insert(&mut self, slot: usize, chunk: Chunk, now: Instant) {
@@ -184,21 +198,48 @@ impl Assembler {
             return self.reject(&key, dropped, stale, Reject::TooLarge);
         }
 
-        // A chunk 0 that doesn't fit the stream's partial (a second chunk 0,
-        // or a new header such as the EventTooBig retry's) starts a new
-        // emission.
-        let restart = env.chunk_number == 0 && self.partials.get(&key).is_some_and(|p| {
-            p.anchor().is_some() || !p.header.same_header(&env)
-        });
-        if restart && self.remove(&key) {
-            dropped += 1;
+        let mut carried = Vec::new();
+        if env.chunk_number == 0 {
+            if let Some(partial) = self.partials.get(&key) {
+                if partial.is_newer_than(&env, timestamp) {
+                    let outcome = ChunkOutcome::Rejected(Reject::Stale);
+                    return AddResult { outcome, dropped, stale: stale + 1 };
+                }
+
+                // A chunk 0 that doesn't fit the stream's partial (a second
+                // chunk 0, or a new header such as the EventTooBig retry's)
+                // starts a new emission.  Chunks of the new emission that
+                // arrived ahead of it carry over.
+                if partial.anchor().is_some() || !partial.header.same_header(&env) {
+                    let old = self.partials.remove(&key).expect("partial present");
+                    self.total_bytes -= old.bytes;
+                    let anchored = old.anchor().is_some();
+                    let same_header = old.header.same_header(&env);
+                    for (slot, chunk) in old.chunks.into_iter().enumerate().skip(1) {
+                        let Some(chunk) = chunk else { continue };
+                        if same_header && chunk.timestamp >= timestamp {
+                            carried.push((slot, chunk));
+                        } else if !anchored {
+                            stale += 1;
+                        }
+                    }
+                    if anchored {
+                        dropped += 1;
+                    }
+                }
+            }
         }
 
         if env.total_chunks == 1 {
-            return AddResult { outcome: ChunkOutcome::Complete(data.to_vec()), dropped, stale };
+            let outcome = ChunkOutcome::Complete { manifest: data.to_vec(), emitted_at: timestamp };
+            return AddResult { outcome, dropped, stale };
         }
 
         let partial = self.partials.entry(key).or_insert_with(|| Partial::new(env, now));
+        for (slot, chunk) in carried {
+            self.total_bytes += chunk.bytes.len();
+            partial.insert(slot, chunk, now);
+        }
 
         if !partial.header.same_header(&env) {
             return self.reject(&key, dropped, stale, Reject::HeaderMismatch);
@@ -230,7 +271,9 @@ impl Assembler {
         if partial.is_complete() {
             let partial = self.partials.remove(&key).expect("partial present");
             self.total_bytes -= partial.bytes;
-            return AddResult { outcome: ChunkOutcome::Complete(partial.into_manifest()), dropped, stale };
+            let emitted_at = partial.anchor().expect("complete partial has chunk 0");
+            let outcome = ChunkOutcome::Complete { manifest: partial.into_manifest(), emitted_at };
+            return AddResult { outcome, dropped, stale };
         }
 
         dropped += self.enforce_caps(&key);
@@ -324,7 +367,7 @@ mod tests {
 
     fn complete(r: AddResult) -> Vec<u8> {
         match r.outcome {
-            ChunkOutcome::Complete(bytes) => bytes,
+            ChunkOutcome::Complete { manifest, .. } => manifest,
             ChunkOutcome::Pending => panic!("expected Complete, got Pending"),
             ChunkOutcome::Rejected(why) => panic!("expected Complete, got {why:?}"),
         }
@@ -394,6 +437,59 @@ mod tests {
         assert_eq!(rejected(r), Reject::Stale);
 
         assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"bb"), 11, now)), b"aabb");
+    }
+
+    #[test]
+    fn completion_reports_the_chunk_zero_timestamp() {
+        let now = Instant::now();
+        let mut a = Assembler::default();
+        let emitted = |r: AddResult| match r.outcome {
+            ChunkOutcome::Complete { emitted_at, .. } => emitted_at,
+            _ => panic!("expected Complete"),
+        };
+
+        assert_eq!(emitted(a.add_chunk(key(1, 1), &build_chunk(1, 0, b"a"), 7, now)), 7);
+        pending(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"b"), 21, now));
+        assert_eq!(emitted(a.add_chunk(key(1, 1), &build_chunk(2, 0, b"a"), 20, now)), 20);
+    }
+
+    #[test]
+    fn older_chunk_zero_does_not_replace_a_newer_emission() {
+        let now = Instant::now();
+
+        // An anchored partial keeps its emission when a late, older chunk 0
+        // arrives.
+        let mut a = Assembler::default();
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"aa"), 10, now));
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"bb"), 11, now));
+        let r = a.add_chunk(key(1, 1), &build_chunk(3, 0, b"old"), 5, now);
+        assert_eq!((r.dropped, r.stale), (0, 1));
+        assert_eq!(rejected(r), Reject::Stale);
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"cc"), 12, now)), b"aabbcc");
+
+        // So does a partial buffering chunks of a newer emission with a
+        // different header.
+        let mut a = Assembler::default();
+        pending(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"bb"), 21, now));
+        assert_eq!(rejected(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"old"), 10, now)), Reject::Stale);
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(2, 0, b"aa"), 20, now)), b"aabb");
+    }
+
+    #[test]
+    fn newer_chunk_zero_keeps_its_own_early_chunks() {
+        let now = Instant::now();
+        let mut a = Assembler::default();
+
+        // Emission A (chunk 0 at 10) is incomplete when chunk 1 of emission B
+        // arrives ahead of B's chunk 0.
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"A0"), 10, now));
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"B1"), 21, now));
+
+        let r = a.add_chunk(key(1, 1), &build_chunk(3, 0, b"B0"), 20, now);
+        assert_eq!((r.dropped, r.stale), (1, 0), "A is abandoned, B1 carries over");
+        pending(r);
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"B2"), 22, now)), b"B0B1B2");
+        assert_eq!(a.total_bytes(), 0);
     }
 
     #[test]
