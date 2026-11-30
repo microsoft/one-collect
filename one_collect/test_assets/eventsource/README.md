@@ -7,7 +7,7 @@ as chunked ETW events and doesn't register it with the OS.
 | File | Purpose |
 |---|---|
 | `one_collect_test_eventsource.xml` | Real `EventSource.GenerateManifest` output for the fixture `TestSource` (provider `OneCollect-Test-InbandManifest`, GUID `{369e340b-d54c-5d95-1211-b7a318f16882}`). Unit tests and the emulated integration test use it. |
-| `EsFixture/` | Small .NET console app that defines `TestSource`. It can regenerate the manifest or emit live events. You don't need it to build or run CI tests. |
+| `EsFixture/` | Small .NET console app that defines `TestSource`. It can regenerate the manifest or emit live events. CI builds it for the live .NET test; you don't need it to build the crate or run the other tests. |
 
 ## Fixture events
 
@@ -38,7 +38,8 @@ dotnet run -c Release -- manifest ..\one_collect_test_eventsource.xml
 real EventSource process. The test is skipped unless `ONE_COLLECT_ES_FIXTURE`
 points to the fixture executable. Like the other ETW integration tests, it needs
 ETW session permissions: membership in Performance Log Users or an elevated
-shell. CI doesn't set `ONE_COLLECT_ES_FIXTURE`, so it runs only locally.
+shell. CI builds the fixture and sets `ONE_COLLECT_ES_FIXTURE`; locally the test
+is opt-in.
 
 ```powershell
 cd one_collect\test_assets\eventsource\EsFixture

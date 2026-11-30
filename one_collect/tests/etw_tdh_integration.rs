@@ -1797,9 +1797,10 @@ fn tdh_decodes_compiled_manifest_all_types() {
 // mixed-mode case an EventSource can produce.
 //
 // `tdh_decodes_live_dotnet_eventsource` drives a real .NET EventSource
-// process.  It is opt-in: set `ONE_COLLECT_ES_FIXTURE` to the path of an
-// executable that runs the fixture `TestSource` (see
-// `test_assets/eventsource/README.md`) and accepts `emit <seconds>`.
+// process.  It runs when `ONE_COLLECT_ES_FIXTURE` points to an executable
+// that runs the fixture `TestSource` and accepts `emit <seconds>`.  CI
+// builds the fixture and sets the variable; locally the test is opt-in
+// (see `test_assets/eventsource/README.md`).
 
 /// Name of the fixture EventSource; its GUID is the EventSource name hash.
 const ES_PROVIDER_NAME: &str = "OneCollect-Test-InbandManifest";
