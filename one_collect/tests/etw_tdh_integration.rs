@@ -220,12 +220,30 @@ where
 fn build_capturing_session_observed<F, R>(
     provider_guid: Guid,
     wide_name: &str,
-    mut on_decoded: F,
-    mut on_record: R,
+    on_decoded: F,
+    on_record: R,
 ) -> EtwSession
 where
     F: FnMut(&one_collect::etw::tdh::TdhDecodedEvent<'_>) + 'static,
     R: FnMut(u16) + 'static,
+{
+    build_session(provider_guid, wide_name, on_decoded, on_record, |_pid| true)
+}
+
+/// Shared by the builders above.  Records whose emitting process fails
+/// `accept_pid` are dropped before they reach the decoder, including
+/// EventSource manifest chunks.
+fn build_session<F, R, A>(
+    provider_guid: Guid,
+    wide_name: &str,
+    mut on_decoded: F,
+    mut on_record: R,
+    accept_pid: A,
+) -> EtwSession
+where
+    F: FnMut(&one_collect::etw::tdh::TdhDecodedEvent<'_>) + 'static,
+    R: FnMut(u16) + 'static,
+    A: Fn(u32) -> bool + 'static,
 {
     let mut session = EtwSession::new();
     let ancillary = session.ancillary_data();
@@ -248,6 +266,10 @@ where
             Some(r) => r,
             None => return Ok(()),
         };
+
+        if !accept_pid(record.EventHeader.ProcessId) {
+            return Ok(());
+        }
 
         // Observe the raw record identity before attempting a decode, so
         // callers can detect that an event of interest arrived even if the
@@ -1798,7 +1820,7 @@ fn tdh_decodes_compiled_manifest_all_types() {
 //
 // `tdh_decodes_live_dotnet_eventsource` drives a real .NET EventSource
 // process.  It runs when `ONE_COLLECT_ES_FIXTURE` points to an executable
-// that runs the fixture `TestSource` and accepts `emit <seconds>`.  CI
+// that runs the fixture `TestSource` and accepts `emit <seconds> wait`.  CI
 // builds the fixture and sets the variable; locally the test is opt-in
 // (see `test_assets/eventsource/README.md`).
 
@@ -1836,6 +1858,9 @@ const ES_BLOB: [u8; 5] = [1, 2, 3, 4, 5];
 const ES_REQUEST: i32 = 42;
 const ES_VERSIONED: i32 = 77;
 const ES_MIXED_TL: i32 = 4242;
+const ES_BYTE_COLOR: u8 = 200;
+const ES_SHORT_LEVEL: i16 = -2;
+const ES_SMALL_AFTER: i32 = 4321;
 
 /// EventSource's manifest event descriptor: Id 0xFFFE, Version 1,
 /// Level LogAlways, Opcode 0xFE, Task 0xFFFE, all non-channel keywords.
@@ -1953,18 +1978,19 @@ fn es_blob_payload() -> Vec<u8> {
     p
 }
 
-/// Builds a session capturing the fixture provider, stopping once every
-/// name in `expected` has been decoded.
+/// Builds a session capturing the fixture provider from processes that pass
+/// `accept_pid`, stopping once every name in `expected` has been decoded.
 fn es_session(
     wide_name: &str,
     expected: &'static [&'static str],
+    accept_pid: impl Fn(u32) -> bool + 'static,
 ) -> (EtwSession, Writable<Vec<CapturedEvent>>, Arc<AtomicBool>) {
     let (captured, _counter, mut sink) = make_capture_sink();
     let seen: Rc<RefCell<std::collections::HashSet<String>>> = Default::default();
     let done = Arc::new(AtomicBool::new(false));
     let done_cb = done.clone();
 
-    let session = build_capturing_session(
+    let session = build_session(
         one_collect::guid_from_provider_name(ES_PROVIDER_NAME),
         wide_name,
         move |decoded| {
@@ -1976,6 +2002,8 @@ fn es_session(
                 done_cb.store(true, Ordering::Relaxed);
             }
         },
+        |_id| {},
+        accept_pid,
     );
 
     (session, captured, done)
@@ -2052,10 +2080,56 @@ fn assert_es_mixed_tl(captured: &[CapturedEvent]) {
     assert_eq!(i32::from_le_bytes(exact::<4>(ev, "Value")), ES_MIXED_TL);
 }
 
+/// `SmallEnums(ByteColor, ShortLevel, int)` as EventSource writes it: each
+/// enum narrower than 32 bits takes 4 bytes.
+fn es_small_enums_payload() -> Vec<u8> {
+    let mut p = u32::from(ES_BYTE_COLOR).to_le_bytes().to_vec();
+    p.extend_from_slice(&i32::from(ES_SHORT_LEVEL).to_le_bytes());
+    p.extend_from_slice(&ES_SMALL_AFTER.to_le_bytes());
+    p
+}
+
+fn assert_es_small_enums(captured: &[CapturedEvent]) {
+    let ev = es_find(captured, "SmallEnums");
+    assert_schema(ev, &["color", "level", "after"], &["u32", "u32", "s32"], "EventSource SmallEnums");
+    assert_eq!(u32::from_le_bytes(exact::<4>(ev, "color")), u32::from(ES_BYTE_COLOR));
+    assert_eq!(i32::from_le_bytes(exact::<4>(ev, "level")), i32::from(ES_SHORT_LEVEL));
+    // Proves both enums were read as 4 bytes.
+    assert_eq!(i32::from_le_bytes(exact::<4>(ev, "after")), ES_SMALL_AFTER);
+}
+
+/// Stops the emulator's writer thread and waits for it, so no event it
+/// writes can reach a later test's session.  Runs on drop, so a failed
+/// capture still stops the writer.
+struct EmulatorWriter {
+    stop: Arc<AtomicBool>,
+    thread: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl Drop for EmulatorWriter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Kills and reaps the fixture process on drop, so a failed capture
+/// doesn't leave it emitting.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[ignore]
 #[test]
 fn tdh_decodes_eventsource_inband_manifest() {
-    const EXPECTED: &[&str] = &["AllScalars", "Strings", "Blob", "Ping", "RequestStart", "MixedTl"];
+    const EXPECTED: &[&str] = &["AllScalars", "Strings", "Blob", "Ping", "RequestStart", "SmallEnums", "MixedTl"];
     let provider_guid = one_collect::guid_from_provider_name(ES_PROVIDER_NAME);
 
     // TraceLogging registration under the same name => same GUID.
@@ -2072,13 +2146,18 @@ fn tdh_decodes_eventsource_inband_manifest() {
         Pin::new_unchecked(tl_provider).register();
     }
 
-    let (mut session, captured, done) = es_session("OneCollect.TdhIntegration.EventSource", EXPECTED);
+    // Only this process emits, so ignore any other process that writes
+    // under the fixture GUID.
+    let own_pid = std::process::id();
+    let (mut session, captured, done) =
+        es_session("OneCollect.TdhIntegration.EventSource", EXPECTED, move |pid| pid == own_pid);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = stop.clone();
+    let writer = EmulatorWriter { stop: Default::default(), thread: Default::default() };
+    let stop_thread = writer.stop.clone();
+    let thread_slot = writer.thread.clone();
     session.add_started_callback(move |_ctx| {
         let stop = stop_thread.clone();
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let emulator = match EventSourceEmulator::register(provider_guid) {
                 Ok(e) => e,
                 Err(code) => {
@@ -2090,6 +2169,7 @@ fn tdh_decodes_eventsource_inband_manifest() {
             let strings = es_strings_payload();
             let blob = es_blob_payload();
             let request = ES_REQUEST.to_le_bytes();
+            let small_enums = es_small_enums_payload();
             let mut builder = tld::EventBuilder::new();
             let mut warned = false;
             let deadline = Instant::now() + TEST_TIMEOUT;
@@ -2104,6 +2184,7 @@ fn tdh_decodes_eventsource_inband_manifest() {
                     (4, 0, 0xFFFA, &blob[..]),
                     (5, 0, 0xFFF9, &[][..]),
                     (6, 1, 1, &request[..]),
+                    (9, 0, 0xFFF5, &small_enums[..]),
                 ] {
                     status = status.max(emulator.write_event(id, 0, opcode, task, payload));
                 }
@@ -2120,12 +2201,13 @@ fn tdh_decodes_eventsource_inband_manifest() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
+        *thread_slot.lock().unwrap() = Some(handle);
     });
 
     let captured = drive_until(session, "one_collect_tdh_eventsource", &captured, move || {
         done.load(Ordering::Relaxed)
     });
-    stop.store(true, Ordering::Relaxed);
+    drop(writer);
 
     assert_es_all_scalars(&captured);
     assert_es_strings(&captured);
@@ -2133,6 +2215,7 @@ fn tdh_decodes_eventsource_inband_manifest() {
     let ping = es_find(&captured, "Ping");
     assert!(ping.field_names.is_empty(), "Ping has no fields");
     assert_es_request(&captured, "RequestStart");
+    assert_es_small_enums(&captured);
     assert_es_mixed_tl(&captured);
 }
 
@@ -2141,7 +2224,7 @@ fn tdh_decodes_eventsource_inband_manifest() {
 fn tdh_decodes_live_dotnet_eventsource() {
     const EXPECTED: &[&str] = &[
         "AllScalars", "Strings", "Misc", "Blob", "Ping",
-        "RequestStart", "RequestStop", "Versioned", "MixedTl",
+        "RequestStart", "RequestStop", "Versioned", "SmallEnums", "MixedTl",
     ];
 
     let Ok(fixture) = std::env::var("ONE_COLLECT_ES_FIXTURE") else {
@@ -2149,15 +2232,32 @@ fn tdh_decodes_live_dotnet_eventsource() {
         return;
     };
 
-    let (mut session, captured, done) = es_session("OneCollect.TdhIntegration.DotNet", EXPECTED);
+    // Only the fixture's records (manifest chunks included) are decoded, so
+    // nothing else writing under the fixture GUID can satisfy the test.
+    let fixture_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let pid_filter = fixture_pid.clone();
+    let (mut session, captured, done) = es_session("OneCollect.TdhIntegration.DotNet", EXPECTED, move |pid| {
+        pid != 0 && pid == pid_filter.load(Ordering::Acquire)
+    });
 
-    let child: Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
+    let child: Arc<std::sync::Mutex<Option<KillOnDrop>>> = Default::default();
     let child_cb = child.clone();
     session.add_started_callback(move |_ctx| {
-        // Started after the session enabled the provider, so the
-        // EventSource sends its manifest as soon as it is constructed.
-        match Command::new(&fixture).args(["emit", "25"]).spawn() {
-            Ok(c) => *child_cb.lock().unwrap() = Some(c),
+        // Started after the session enabled the provider.  With `wait`, the
+        // fixture creates its EventSource (which sends the manifest) only
+        // after its PID is recorded and a line arrives on stdin.
+        let spawned = Command::new(&fixture)
+            .args(["emit", "25", "wait"])
+            .stdin(std::process::Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(mut c) => {
+                fixture_pid.store(c.id(), Ordering::Release);
+                if let Some(mut stdin) = c.stdin.take() {
+                    let _ = std::io::Write::write_all(&mut stdin, b"\n");
+                }
+                *child_cb.lock().unwrap() = Some(KillOnDrop(c));
+            }
             Err(e) => eprintln!("WARN: failed to start {fixture}: {e}"),
         }
     });
@@ -2165,10 +2265,7 @@ fn tdh_decodes_live_dotnet_eventsource() {
     let captured = drive_until(session, "one_collect_tdh_dotnet", &captured, move || {
         done.load(Ordering::Relaxed)
     });
-    if let Some(mut c) = child.lock().unwrap().take() {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
+    drop(child.lock().unwrap().take());
 
     assert_es_all_scalars(&captured);
     assert_es_strings(&captured);
@@ -2179,12 +2276,20 @@ fn tdh_decodes_live_dotnet_eventsource() {
     let ev = es_find(&captured, "Misc");
     assert_eq!(field_bytes(ev, "g"), ES_GUID_BYTES);
     assert_eq!(i64::from_le_bytes(exact::<8>(ev, "when")), ES_FILETIME);
-    assert_eq!(u64::from_le_bytes(exact::<8>(ev, "ptr")), ES_PTR);
+    // IntPtr is 4 or 8 bytes depending on the fixture's bitness.
+    let ptr = field_bytes(ev, "ptr");
+    let ptr = match ptr.len() {
+        4 => u64::from(u32::from_le_bytes(ptr.try_into().unwrap())),
+        8 => u64::from_le_bytes(ptr.try_into().unwrap()),
+        n => panic!("unexpected IntPtr width {n}"),
+    };
+    assert_eq!(ptr, ES_PTR);
     assert_eq!(u32::from_le_bytes(exact::<4>(ev, "color")), ES_COLOR);
 
     let ev = es_find(&captured, "Versioned");
     assert_eq!(i32::from_le_bytes(exact::<4>(ev, "value")), ES_VERSIONED);
 
     assert!(es_find(&captured, "Ping").field_names.is_empty());
+    assert_es_small_enums(&captured);
     assert_es_mixed_tl(&captured);
 }
