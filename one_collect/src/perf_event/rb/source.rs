@@ -159,9 +159,9 @@ impl RingBufSessionBuilder {
     /// until at least `bytes` of data have accumulated in its ring
     /// buffer.
     ///
-    /// By default the kernel marks the fd readable on every event.
-    /// Raising the watermark amortizes wakeup cost in exchange for
-    /// additional latency.
+    /// A larger watermark amortizes wakeup cost in exchange for
+    /// additional latency. Use a nonzero watermark to wake for
+    /// non-sample records, such as kernel task records.
     ///
     /// This setting only takes effect for consumers that wait on the
     /// per-CPU perf fds (for example via `epoll(2)` or
@@ -175,8 +175,7 @@ impl RingBufSessionBuilder {
     /// readable. [`Self::build`] returns an error if this constraint is
     /// violated.
     ///
-    /// A value of `0` keeps the kernel default of marking the fd
-    /// readable on every event.
+    /// A value of `0` uses the kernel's default watermark behavior.
     pub fn with_wakeup_watermark(
         &mut self,
         bytes: u32) -> Self {
@@ -524,6 +523,7 @@ pub struct RingBufDataSource {
     enabled: bool,
     target_pids: Option<Vec<i32>>,
     target_cpus: Option<Vec<u16>>,
+    all_cpu_events: bool,
     kernel_builder: Option<RingBufBuilder<Kernel>>,
     event_builder: Option<RingBufBuilder<Tracepoint>>,
     profiling_builder: Option<RingBufBuilder<Profiling>>,
@@ -549,6 +549,8 @@ impl RingBufDataSource {
         bpf_builder: Option<RingBufBuilder<Bpf>>,
         soft_page_faults_builder: Option<RingBufBuilder<PageFaults>>,
         hard_page_faults_builder: Option<RingBufBuilder<PageFaults>>) -> Self {
+        let all_cpu_events = kernel_builder.as_ref()
+            .is_some_and(RingBufBuilder::captures_all_cpu_records);
         Self {
             readers: Vec::new(),
             cursors: Vec::new(),
@@ -558,6 +560,7 @@ impl RingBufDataSource {
             pages,
             target_pids,
             target_cpus,
+            all_cpu_events,
             kernel_builder,
             event_builder,
             profiling_builder,
@@ -940,17 +943,19 @@ impl RingBufDataSource {
         Ok(())
     }
 
+    fn note_all_cpu_events(&mut self, all_cpus: bool, count: usize) {
+        self.all_cpu_events |= all_cpus && count != 0;
+    }
+
     /// CPUs whose leader-ring fd should be exposed by
-    /// [`PerfDataSource::perf_fds`]. CPUs masked out by the builder's
-    /// `target_cpus` are excluded so the exposed fds match the
-    /// configured CPU set. Yields CPUs in `leader_ids` order;
+    /// [`PerfDataSource::perf_fds`]. Yields CPUs in `leader_ids` order;
     /// [`PerfDataSource::perf_fds`] sorts the final result.
     #[cfg(target_os = "linux")]
     fn fd_cpus(&self) -> impl Iterator<Item = u32> + '_ {
         self.leader_ids
             .keys()
             .copied()
-            .filter(move |cpu| match &self.target_cpus {
+            .filter(move |cpu| self.all_cpu_events || match &self.target_cpus {
                 Some(target_cpus) => target_cpus.contains(&(*cpu as u16)),
                 None => true,
             })
@@ -1152,6 +1157,8 @@ impl PerfDataSource for RingBufDataSource {
                 },
             }
 
+            let all_cpus = target_cpus.is_none();
+            self.note_all_cpu_events(all_cpus, files.len());
             info!("BPF files created: file_count={}", files.len());
         } else {
             warn!("create_bpf_files: no BPF builder configured");
@@ -1243,6 +1250,8 @@ impl PerfDataSource for RingBufDataSource {
                 return Err(err);
             }
 
+            let count = self.ring_bufs.len() - before.len();
+            self.note_all_cpu_events(event.has_no_cpu_mask_flag(), count);
             info!("Event added: event_name={}, event_id={}", event.name(), event.id());
         } else {
             warn!("add_event: no event builder configured");
@@ -1302,6 +1311,7 @@ impl PerfDataSource for RingBufDataSource {
                 }
             }
         }
+        self.note_all_cpu_events(event.has_no_cpu_mask_flag(), ids.len());
         Ok(ids)
     }
 
@@ -1563,12 +1573,8 @@ impl PerfDataSource for RingBufDataSource {
          * via `PERF_EVENT_IOC_SET_OUTPUT`, so their fds are not
          * separately wakeable and are intentionally not exposed.
          *
-         * Only CPUs selected by the builder's `target_cpus` are
-         * returned. Leader rings exist on every CPU (all-CPU events such
-         * as kernel records and `no_cpu_mask` events redirect into
-         * them), but a consumer that masked CPUs out should not be handed
-         * fds for them; that data still flows through the normal
-         * `parse_all` path. */
+         * Expose every CPU when an event can write to every CPU ring;
+         * otherwise only expose the configured target CPUs. */
         let mut fds: Vec<(u32, BorrowedFd<'_>)> = self
             .fd_cpus()
             .filter_map(|cpu| {
@@ -1666,6 +1672,140 @@ mod tests {
         let mut cpus: Vec<u32> = source.fd_cpus().collect();
         cpus.sort_unstable();
         assert_eq!(vec![0u32, 1u32, 2u32], cpus);
+    }
+
+    #[test]
+    fn fd_cpus_returns_all_for_kernel_records() {
+        let builders = [
+            RingBufBuilder::for_kernel().with_executable_mmap_records(),
+            RingBufBuilder::for_kernel().with_all_mmap_records(),
+            RingBufBuilder::for_kernel().with_comm_records(),
+            RingBufBuilder::for_kernel().with_task_records(),
+            RingBufBuilder::for_kernel().with_cswitch_records(),
+        ];
+        for builder in builders {
+            let mut source = RingBufDataSource::new(
+                1, None, Some(vec![1]), Some(builder), None, None, None, None, None, None);
+            for cpu in 0..3 {
+                source.leader_ids.insert(cpu, cpu as u64);
+            }
+            let mut cpus: Vec<_> = source.fd_cpus().collect();
+            cpus.sort_unstable();
+            assert_eq!(cpus, vec![0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn fd_cpus_expands_only_for_successful_all_cpu_events() {
+        let mut source = RingBufDataSource::new(
+            1, Some(Vec::new()), Some(vec![1]), None, None, None, None, None, None, None);
+        for cpu in 0..3 {
+            source.leader_ids.insert(cpu, cpu as u64);
+        }
+        source.note_all_cpu_events(true, 0);
+        source.note_all_cpu_events(false, 1);
+        assert_eq!(source.fd_cpus().collect::<Vec<_>>(), vec![1]);
+        source.note_all_cpu_events(true, 1);
+        let mut cpus: Vec<_> = source.fd_cpus().collect();
+        cpus.sort_unstable();
+        assert_eq!(cpus, vec![0, 1, 2]);
+    }
+
+    #[test]
+    #[ignore = "requires perf access and at least two available CPUs"]
+    fn live_all_cpu_kernel_event_is_wakeable_on_unselected_cpu() {
+        use std::cell::RefCell;
+        use std::os::fd::AsRawFd;
+
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of_val(&allowed), &mut allowed)
+        }, 0);
+        let cpus: Vec<_> = (0..cpu_count())
+            .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu as usize, &allowed) })
+            .take(2)
+            .collect();
+        assert_eq!(cpus.len(), 2);
+        let other_cpu = cpus[1];
+        let mut session = RingBufSessionBuilder::new()
+            .with_target_cpu(cpus[0] as u16)
+            .with_wakeup_watermark(1)
+            .with_kernel_events(RingBufBuilder::for_kernel().with_task_records())
+            .build().unwrap();
+        let exits = Rc::new(RefCell::new(Vec::new()));
+        let seen = exits.clone();
+        let event = session.fork_event();
+        let pid_field = event.format().get_field_ref_unchecked("pid");
+        event.add_callback(move |data| {
+            seen.borrow_mut().push(data.format().get_u32(pid_field, data.event_data())?);
+            Ok(())
+        });
+        session.enable().unwrap();
+        let fd = session.perf_fds().into_iter()
+            .find(|(cpu, _)| *cpu == other_cpu).unwrap().1.as_raw_fd();
+        let pid = std::thread::spawn(move || {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(other_cpu as usize, &mut set);
+                assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set), 0);
+            }
+            let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+            let pid = child.id();
+            assert!(child.wait().unwrap().success());
+            pid
+        }).join().unwrap();
+        let mut poll_fd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 1000) }, 1);
+        session.parse_for_cpu(other_cpu).unwrap();
+        assert!(exits.borrow().contains(&pid));
+        session.disable().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires perf and tracefs access"]
+    fn live_all_cpu_tracepoint_expands_fd_set() {
+        assert!(cpu_count() > 1);
+        let mut session = RingBufSessionBuilder::new()
+            .with_target_cpu(0)
+            .with_tracepoint_events(RingBufBuilder::for_tracepoint())
+            .build().unwrap();
+        assert_eq!(session.perf_fds().len(), 1);
+
+        let tracefs = crate::tracefs::TraceFS::open().unwrap();
+        let event = tracefs.find_event("sched", "sched_process_fork").unwrap();
+        session.add_event(event).unwrap();
+        assert_eq!(session.perf_fds().len(), 1);
+        let mut event = tracefs.find_event("sched", "sched_process_exec").unwrap();
+        event.set_no_cpu_mask_flag();
+        session.add_event(event).unwrap();
+        assert_eq!(session.perf_fds().len(), cpu_count() as usize);
+    }
+
+    #[test]
+    #[ignore = "requires perf and tracefs access"]
+    fn live_all_cpu_private_and_bpf_events_expand_fd_set() {
+        assert!(cpu_count() > 1);
+        let mut source = RingBufDataSource::new(
+            1, None, Some(vec![0]), None, None, None, None, None, None, None);
+        source.build().unwrap();
+        assert_eq!(source.perf_fds().len(), 1);
+        let tracefs = crate::tracefs::TraceFS::open().unwrap();
+        let mut event = tracefs.find_event("sched", "sched_process_fork").unwrap();
+        event.set_no_cpu_mask_flag();
+        assert!(!source.add_process_exit_tracepoint(&event).unwrap().is_empty());
+        assert_eq!(source.perf_fds().len(), cpu_count() as usize);
+
+        let mut source = RingBufDataSource::new(
+            1, None, Some(vec![0]), None, None, None, None,
+            Some(RingBufBuilder::for_bpf()), None, None);
+        source.build().unwrap();
+        assert_eq!(source.perf_fds().len(), 1);
+        let event = Event::new(1, "test".into());
+        assert!(!source.create_bpf_files(Some(&event)).unwrap().is_empty());
+        assert_eq!(source.perf_fds().len(), 1);
+        assert!(!source.create_bpf_files(None).unwrap().is_empty());
+        assert_eq!(source.perf_fds().len(), cpu_count() as usize);
     }
 
     #[test]

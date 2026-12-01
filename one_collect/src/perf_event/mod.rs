@@ -671,18 +671,22 @@ impl PerfSession {
     /// Borrow the per-CPU perf file descriptors backing this session,
     /// paired with their CPU index.
     ///
-    /// Only the CPUs selected by the builder's
-    /// [`RingBufSessionBuilder::with_target_cpu`] are returned (all CPUs
-    /// when no target is set). All-CPU events such as kernel records and
-    /// `no_cpu_mask` events still land on masked-out CPUs' rings and are
-    /// processed through the normal [`Self::parse_all`] path; they are
-    /// just not exposed as separately wakeable fds here.
+    /// Returns only CPUs selected by
+    /// [`RingBufSessionBuilder::with_target_cpu`] when every event is
+    /// CPU-masked. Returns all CPUs when no target is set or an event
+    /// captures data on every CPU, including kernel records and events
+    /// with `no_cpu_mask`.
+    ///
+    /// The set can expand when events are added or the session is
+    /// enabled. Callers must refresh their watched fd set after either
+    /// operation.
     ///
     /// Intended for consumers that want to wait on the perf fds directly
     /// (for example via `epoll(2)` or `tokio::io::unix::AsyncFd`) instead
-    /// of relying on the built-in poll/sleep read loop. Pair this with
-    /// [`RingBufSessionBuilder::with_wakeup_watermark`]
-    /// to control how often the kernel marks the fds readable.
+    /// of relying on the built-in poll/sleep read loop. Configure a
+    /// nonzero watermark with [`RingBufSessionBuilder::with_wakeup_watermark`]
+    /// to receive wakeups for non-sample records such as kernel task records;
+    /// event-count wakeups alone may not signal them.
     ///
     /// Consumers using this with an async runtime (for example a
     /// single-threaded Tokio `current_thread` runtime) must also call
@@ -906,8 +910,8 @@ impl PerfSession {
     /// consumer can return to waiting on fd readiness.
     ///
     /// The `cpu` value must come from [`Self::perf_fds`]. Calling this
-    /// with a CPU that the session has no ring for (for example a CPU
-    /// masked out by the builder, or a non-perf source) returns
+    /// with a CPU that the session has no ring for (for example a
+    /// non-perf source) returns
     /// [`ParseForCpuError::UnknownCpu`] without reading anything.
     ///
     /// Unlike [`Self::parse_all`], this never sleeps when the ring is

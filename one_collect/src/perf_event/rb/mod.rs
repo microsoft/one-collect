@@ -364,8 +364,7 @@ impl<T> RingBufBuilder<T> {
     /// buffer has accumulated at least `bytes` of data.
     ///
     /// Sets `FLAG_WATERMARK` and `wakeup_events_watermark` on the
-    /// underlying `perf_event_attr`. A value of `0` keeps the kernel
-    /// default of waking on every event.
+    /// underlying `perf_event_attr`.
     pub(crate) const fn set_wakeup_watermark(&mut self, bytes: u32) {
         self.attributes.flags |= FLAG_WATERMARK;
         self.attributes.wakeup_events_watermark = bytes;
@@ -479,6 +478,11 @@ impl RingBufBuilder<Bpf> {
 }
 
 impl RingBufBuilder<Kernel> {
+    pub(crate) fn captures_all_cpu_records(&self) -> bool {
+        self.attributes.flags & (FLAG_MMAP | FLAG_MMAP2 | FLAG_COMM |
+            FLAG_TASK | FLAG_CONTEXT_SWITCH) != 0
+    }
+
     pub fn with_executable_mmap_records(&self) -> Self {
         let mut attributes = self.attributes;
 
