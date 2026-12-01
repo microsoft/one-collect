@@ -27,6 +27,15 @@ without per-language support. The unwinding implementation lives in the internal
 `ruwind` module; the types it surfaces in the public API are re-exported from
 the `one_collect::unwind` module.
 
+On Linux, process exit tracking uses the `sched_process_exit` tracepoint's
+`group_dead` field when available. If the field is unavailable, or a matching
+tracepoint sample cannot be found for a leader exit record, tracking falls back
+to the thread-group leader's exit and logs a warning. Samples queued on another
+CPU are checked without consuming that CPU's events. A missing sample may have
+been lost or filtered. A leader can exit before its workers, so this fallback
+can report an early process exit and discard unwind state while workers are
+still running.
+
 ## Pre-release software
 
 This project is currently in pre-release mode. It is expected that there may be

@@ -1234,6 +1234,95 @@ impl PerfDataSource for RingBufDataSource {
         Ok(())
     }
 
+    fn add_process_exit_tracepoint(
+        &mut self,
+        event: &Event) -> IOResult<Vec<u64>> {
+        if self.event_builder.is_none() {
+            return Err(io_error("No tracepoint builder configured"));
+        }
+
+        let before: HashSet<u64> = self.ring_bufs.keys().copied().collect();
+        self.add_event(event)?;
+        Ok(self.ring_bufs.keys()
+            .filter(|id| !before.contains(id))
+            .copied()
+            .collect())
+    }
+
+    fn find_pending_process_exit(
+        &self,
+        ids: &HashSet<u64>,
+        claimed: &HashSet<(u32, u32, u64)>,
+        pid: u32,
+        tid: u32,
+        before: u64,
+        current_cpu: u32) -> IOResult<Option<u64>> {
+        let current_index = self.cpu_to_reader_index
+            .get(current_cpu as usize)
+            .and_then(|index| *index);
+        let mut latest = None;
+        let mut temp = Vec::new();
+
+        for (index, reader) in self.readers.iter().enumerate() {
+            let mut cursor = CpuRingCursor::default();
+            reader.begin_reading(&mut cursor);
+            // The current CPU's tail may still include records already parsed.
+            if Some(index) == current_index {
+                cursor.set(self.cursors[index].start(), cursor.end());
+            }
+
+            while cursor.more() {
+                let mut start = 0;
+                let header = reader.peek_header(&cursor, reader.data_slice(), &mut start)?;
+                if header.size < abi::Header::data_offset() as u16 ||
+                    u64::from(header.size) > cursor.end() - cursor.start() {
+                    return Err(io_error("Incomplete perf record during process-exit look-ahead"));
+                }
+                let raw = reader.read(&mut cursor, &mut temp)?;
+                if header.entry_type != abi::PERF_RECORD_SAMPLE {
+                    continue;
+                }
+                let offset = abi::Header::data_offset();
+                let read_u64 = |offset: usize| -> IOResult<u64> {
+                    let bytes = raw.get(offset..offset + 8)
+                        .ok_or_else(|| io_error("Incomplete process-exit sample"))?;
+                    Ok(u64::from_ne_bytes(bytes.try_into().unwrap()))
+                };
+                let read_u32 = |offset: usize| -> IOResult<u32> {
+                    let bytes = raw.get(offset..offset + 4)
+                        .ok_or_else(|| io_error("Incomplete process-exit sample"))?;
+                    Ok(u32::from_ne_bytes(bytes.try_into().unwrap()))
+                };
+                let id = read_u64(offset)?;
+                if !ids.contains(&id) {
+                    continue;
+                }
+                let buf = self.ring_bufs.get(&id)
+                    .ok_or_else(|| io_error("Unknown process-exit sample ID"))?;
+                let ancillary = buf.ancillary();
+                let required = abi::PERF_SAMPLE_IDENTIFIER | abi::PERF_SAMPLE_TID |
+                    abi::PERF_SAMPLE_TIME;
+                if ancillary.sample_type() & required != required {
+                    return Err(io_error("Process-exit sample lacks identity or time"));
+                }
+                let mut offset = offset + 8;
+                if ancillary.sample_type() & abi::PERF_SAMPLE_IP != 0 {
+                    offset += 8;
+                }
+                let sample_pid = read_u32(offset)?;
+                let sample_tid = read_u32(offset + 4)?;
+                let time = read_u64(offset + 8)?;
+                if sample_pid == pid && sample_tid == tid && time <= before &&
+                    !claimed.contains(&(pid, tid, time)) &&
+                    latest.is_none_or(|previous| time > previous) {
+                    latest = Some(time);
+                }
+            }
+        }
+
+        Ok(latest)
+    }
+
     fn begin_reading(&mut self) {
         trace!("begin_reading: starting read cycle for {} readers", self.readers.len());
 
@@ -1627,6 +1716,52 @@ mod tests {
 
         assert_eq!(known_time, time);
         assert_eq!(24, cursor.start());
+    }
+
+    #[test]
+    fn process_exit_look_ahead_does_not_consume_other_cpu() {
+        let mut ring = InProcessRingBuf::new(1);
+        let mut writer = ring.writer();
+        let reader = ring.create_reader();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&42u64.to_ne_bytes());
+        payload.extend_from_slice(&123u32.to_ne_bytes());
+        payload.extend_from_slice(&123u32.to_ne_bytes());
+        payload.extend_from_slice(&11u64.to_ne_bytes());
+        let mut record = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_SAMPLE, 0, &payload, &mut record);
+        writer.write(&record);
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.readers.push(reader);
+        source.cursors.push(CpuRingCursor::default());
+        let attributes = Rc::new(RingBufBuilder::common_attributes());
+        source.ring_bufs.insert(42, CpuRingBuf::new(0, attributes));
+        let ids = HashSet::from([42]);
+        let mut claimed = HashSet::new();
+        assert_eq!(
+            source.find_pending_process_exit(&ids, &claimed, 123, 123, 12, 1).unwrap(),
+            Some(11));
+        assert_eq!(
+            source.find_pending_process_exit(&ids, &claimed, 123, 123, 10, 1).unwrap(),
+            None);
+        claimed.insert((123, 123, 11));
+        assert_eq!(
+            source.find_pending_process_exit(&ids, &claimed, 123, 123, 12, 1).unwrap(),
+            None);
+
+        claimed.clear();
+        source.cpu_to_reader_index = vec![Some(0)];
+        source.cursors[0].set(record.len() as u64, record.len() as u64);
+        assert_eq!(
+            source.find_pending_process_exit(&ids, &claimed, 123, 123, 12, 0).unwrap(),
+            None);
+
+        let mut cursor = CpuRingCursor::default();
+        source.readers[0].begin_reading(&mut cursor);
+        let mut temp = Vec::new();
+        assert_eq!(source.readers[0].read(&mut cursor, &mut temp).unwrap(), &record);
     }
 
     #[test]

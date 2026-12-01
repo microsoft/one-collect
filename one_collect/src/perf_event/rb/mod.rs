@@ -618,6 +618,10 @@ impl CpuRingCursor {
     pub(crate) fn start(&self) -> u64 {
         self.start
     }
+
+    pub(crate) fn end(&self) -> u64 {
+        self.end
+    }
 }
 
 pub(crate) struct CpuRingReader {

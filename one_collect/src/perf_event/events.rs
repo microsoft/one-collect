@@ -87,6 +87,15 @@ pub(crate) fn exit() -> Event {
     event
 }
 
+pub(crate) fn process_exit() -> Event {
+    let mut event = Event::new(0, "__process_exit".into());
+    event.format_mut().add_field(EventField::new(
+        "pid".into(), "u32".into(),
+        LocationType::Static, 0, 4));
+    event.set_no_cpu_mask_flag();
+    event
+}
+
 pub(crate) fn fork() -> Event {
     let mut event = Event::new(0, "__fork".into());
     let mut offset: usize = 0;
