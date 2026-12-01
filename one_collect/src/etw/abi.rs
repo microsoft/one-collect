@@ -562,6 +562,10 @@ pub(crate) trait EventRecordExt {
         &self,
         ext_type: u16,
     ) -> Option<*const EVENT_HEADER_EXTENDED_DATA_ITEM>;
+
+    /// Borrows the first matching item's payload from the record. Returns
+    /// `None` if the item is absent, empty, or has a null data pointer.
+    fn extended_data_bytes(&self, ext_type: u16) -> Option<&[u8]>;
 }
 
 // SAFETY guard for the `provider_guid` / `activity_guid` transmutes below.
@@ -651,6 +655,21 @@ impl EventRecordExt for EVENT_RECORD {
         }
         None
     }
+
+    fn extended_data_bytes(&self, ext_type: u16) -> Option<&[u8]> {
+        let item = self.find_extended_data(ext_type)?;
+        // SAFETY: The item is in this record's extended-data array. ETW keeps
+        // that array and the DataSize initialized bytes at a non-null DataPtr
+        // readable for the callback; the slice borrows from the record.
+        unsafe {
+            let item = &*item;
+            let data = item.DataPtr as *const u8;
+            if data.is_null() || item.DataSize == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data, usize::from(item.DataSize)))
+        }
+    }
 }
 
 pub(super) struct TraceFilter {
@@ -710,6 +729,7 @@ impl TraceEnable {
         self.callstack_keyword = Some(keyword);
     }
 
+    /// Omits filter descriptors without dropping explicitly requested provider properties.
     pub fn ensure_no_filtering(
         &mut self) {
         self.no_filtering = true;
@@ -803,31 +823,54 @@ impl TraceEnable {
         &self,
         handle: u64,
         target_pids: &Option<Vec<i32>>) -> anyhow::Result<()> {
+        self.with_enable_parameters(target_pids, |params| {
+            let result = unsafe {
+                EnableTraceEx2(
+                    handle,
+                    &self.provider,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    self.level,
+                    self.keyword,
+                    0,
+                    0,
+                    params)
+            };
+
+            if result != 0 {
+                anyhow::bail!("EnableTraceEx2 failed with {}", result);
+            }
+
+            Ok(())
+        })
+    }
+
+    fn with_enable_parameters(
+        &self,
+        target_pids: &Option<Vec<i32>>,
+        enable: impl FnOnce(&ENABLE_TRACE_PARAMETERS) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut params = ENABLE_TRACE_PARAMETERS::default();
+
+        // Keep every descriptor and backing buffer alive through the enable call.
+        let events_filter;
+        let callstacks_filter;
+        let callstack_kw_filter;
+        let mut filters = Vec::new();
 
         if !self.no_filtering {
             let mut events = EVENT_FILTER_DESCRIPTOR::default();
-            let events_filter = Self::build_event_filter(&self.events);
+            events_filter = Self::build_event_filter(&self.events);
             events.Type = EVENT_FILTER_TYPE_EVENT_ID;
             events.Filter = events_filter.as_ptr();
             events.Size = events_filter.len() as u32;
 
             let mut callstacks = EVENT_FILTER_DESCRIPTOR::default();
-            let callstacks_filter = Self::build_event_filter(&self.callstacks);
+            callstacks_filter = Self::build_event_filter(&self.callstacks);
             callstacks.Type = EVENT_FILTER_TYPE_STACKWALK;
             callstacks.Filter = callstacks_filter.as_ptr();
             callstacks.Size = callstacks_filter.len() as u32;
 
             let mut pids = EVENT_FILTER_DESCRIPTOR::default();
             pids.Type = EVENT_FILTER_TYPE_PID;
-
-            let mut callstack_kw_filter = EVENT_FILTER_LEVEL_KW::default();
-            let mut callstack_kw = EVENT_FILTER_DESCRIPTOR::default();
-            callstack_kw.Type = EVENT_FILTER_TYPE_STACKWALK_LEVEL_KW;
-            callstack_kw.Filter = &callstack_kw_filter as *const EVENT_FILTER_LEVEL_KW as *const u8;
-            callstack_kw.Size = std::mem::size_of::<EVENT_FILTER_LEVEL_KW>() as u32;
-
-            let mut filters = Vec::new();
 
             if let Some(custom) = &self.custom_filter {
                 let mut custom_desc = EVENT_FILTER_DESCRIPTOR::default();
@@ -860,34 +903,25 @@ impl TraceEnable {
             }
 
             if let Some(callstack_keyword) = self.callstack_keyword {
-                callstack_kw_filter.FilterIn = 1;
-                callstack_kw_filter.MatchAnyKeyword = callstack_keyword;
+                callstack_kw_filter = EVENT_FILTER_LEVEL_KW {
+                    MatchAnyKeyword: callstack_keyword,
+                    FilterIn: 1,
+                    ..EVENT_FILTER_LEVEL_KW::default()
+                };
+                let mut callstack_kw = EVENT_FILTER_DESCRIPTOR::default();
+                callstack_kw.Type = EVENT_FILTER_TYPE_STACKWALK_LEVEL_KW;
+                callstack_kw.Filter = &callstack_kw_filter as *const EVENT_FILTER_LEVEL_KW as *const u8;
+                callstack_kw.Size = std::mem::size_of::<EVENT_FILTER_LEVEL_KW>() as u32;
 
                 filters.push(callstack_kw);
             }
 
-            params.EnableProperty |= self.properties;
             params.EnableFilterDesc = filters.as_ptr();
             params.FilterDescCount = filters.len() as u32;
         }
 
-        unsafe {
-            let result = EnableTraceEx2(
-                handle,
-                &self.provider,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                self.level,
-                self.keyword,
-                0,
-                0,
-                &params);
-
-            if result != 0 {
-                anyhow::bail!("EnableTraceEx2 failed with {}", result);
-            }
-        }
-
-        Ok(())
+        params.EnableProperty |= self.properties;
+        enable(&params)
     }
 }
 
@@ -1249,6 +1283,23 @@ impl Drop for TraceSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_filtering_preserves_explicit_provider_properties() {
+        let mut enable = TraceEnable::new(Guid::default());
+        let properties = EVENT_ENABLE_PROPERTY_ENABLE_SILOS
+            | EVENT_ENABLE_PROPERTY_SOURCE_CONTAINER_TRACKING;
+        enable.ensure_property(properties);
+        enable.add_event(42, true);
+        enable.ensure_no_filtering();
+
+        enable.with_enable_parameters(&None, |params| {
+            assert_eq!(params.EnableProperty, properties);
+            assert_eq!(params.FilterDescCount, 0);
+            assert!(params.EnableFilterDesc.is_null());
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn ordinary_session_does_not_use_system_logger_mode() {
