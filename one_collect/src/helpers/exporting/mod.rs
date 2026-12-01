@@ -1330,6 +1330,7 @@ pub enum ExportFilterAction {
     Drop,
 }
 
+#[derive(Clone, Copy)]
 struct PendingKernelDynamicSymbol {
     time: u64,
     address: u64,
@@ -1861,7 +1862,8 @@ impl ExportMachine {
     /// registered or unregistered at `time`. These are used when kernel
     /// mappings are added so that samples resolve against the code that was
     /// loaded when they were taken, even if it was unloaded before the
-    /// trace was finalized. Records must be supplied in time order.
+    /// trace was finalized. Records are reconciled in timestamp order when
+    /// kernel mappings are added, along with records collected from perf.
     pub fn add_kernel_dynamic_symbol(
         &mut self,
         time: u64,
@@ -1870,15 +1872,11 @@ impl ExportMachine {
         kind: KernelDynamicSymbolKind,
         unregister: bool,
         name: &str) {
-        let name_id = self.strings.to_id(name);
-
-        if unregister {
-            self.kernel_dynamic_symbols.unregister(time, address, len, kind, name_id);
-        } else {
-            self.kernel_dynamic_symbols.register(time, address, len, kind, name_id);
-        }
+        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name);
     }
 
+    /// Returns the reconciled symbols. Pending records are applied when
+    /// kernel mappings are added.
     pub fn kernel_dynamic_symbols(&self) -> &KernelDynamicSymbols {
         &self.kernel_dynamic_symbols
     }
@@ -1898,15 +1896,52 @@ impl ExportMachine {
     }
 
     fn apply_pending_kernel_dynamic_symbols(&mut self) {
-        self.pending_kernel_dynamic_symbols.sort_by_key(|event| (event.time, !event.unregister));
-        for event in self.pending_kernel_dynamic_symbols.drain(..) {
-            if event.unregister {
-                self.kernel_dynamic_symbols.unregister(
-                    event.time, event.address, event.len, event.kind, event.name_id);
-            } else {
-                self.kernel_dynamic_symbols.register(
-                    event.time, event.address, event.len, event.kind, event.name_id);
+        let mut pending = std::mem::take(&mut self.pending_kernel_dynamic_symbols);
+        pending.sort_by_key(|event| event.time);
+        let mut first = 0;
+        while first < pending.len() {
+            let end = first + pending[first..].partition_point(|event| event.time == pending[first].time);
+            let group = &pending[first..end];
+            if group.len() == 1 {
+                self.apply_kernel_dynamic_symbol(group[0]);
+                first = end;
+                continue;
             }
+            let key = |event: &PendingKernelDynamicSymbol| {
+                (event.address, event.len, event.kind, event.name_id)
+            };
+            let registrations: HashSet<_> = group.iter()
+                .filter(|event| !event.unregister).map(key).collect();
+            let mut closed_prior = HashSet::new();
+            let mut early = Vec::new();
+            let mut late = Vec::new();
+            for event in group.iter().filter(|event| event.unregister) {
+                let identity = key(event);
+                let closes_prior = self.kernel_dynamic_symbols.has_open_identity(
+                    event.address, event.len, event.kind, event.name_id) &&
+                    closed_prior.insert(identity);
+                if !closes_prior && registrations.contains(&identity) {
+                    late.push(*event);
+                } else {
+                    early.push(*event);
+                }
+            }
+            for event in early.into_iter()
+                .chain(group.iter().filter(|event| !event.unregister).copied())
+                .chain(late) {
+                self.apply_kernel_dynamic_symbol(event);
+            }
+            first = end;
+        }
+    }
+
+    fn apply_kernel_dynamic_symbol(&mut self, event: PendingKernelDynamicSymbol) {
+        if event.unregister {
+            self.kernel_dynamic_symbols.unregister(
+                event.time, event.address, event.len, event.kind, event.name_id);
+        } else {
+            self.kernel_dynamic_symbols.register(
+                event.time, event.address, event.len, event.kind, event.name_id);
         }
     }
 

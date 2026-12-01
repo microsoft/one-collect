@@ -398,13 +398,24 @@ impl ExportProcessSample {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct ExportMappingUnload {
     time: u64,
     id: usize,
     start: u64,
     end: u64,
+    #[cfg(target_os = "linux")]
+    projected_kernel: bool,
 }
+
+impl PartialEq for ExportMappingUnload {
+    fn eq(&self, other: &Self) -> bool {
+        self.time == other.time && self.id == other.id &&
+            self.start == other.start && self.end == other.end
+    }
+}
+
+impl Eq for ExportMappingUnload {}
 
 impl ExportMappingUnload {
     pub fn new(
@@ -412,7 +423,11 @@ impl ExportMappingUnload {
         id: usize,
         start: u64,
         end: u64) -> Self {
-        Self { time, id, start, end }
+        Self {
+            time, id, start, end,
+            #[cfg(target_os = "linux")]
+            projected_kernel: false,
+        }
     }
 
     pub fn time(&self) -> u64 { self.time }
@@ -771,6 +786,32 @@ impl ExportProcess {
         }
 
         self.mappings.mappings_mut().push(mapping);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn add_kernel_mapping(&mut self, mut mapping: ExportMapping) {
+        mapping.projected_kernel = true;
+        self.add_mapping(mapping);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_kernel_mappings(&mut self) {
+        if !self.mappings.mappings().iter().any(|mapping| mapping.projected_kernel) &&
+            !self.mapping_unloads.iter().any(|unload| unload.projected_kernel) {
+            return;
+        }
+        self.mappings.mappings_mut().retain(|mapping| !mapping.projected_kernel);
+        self.mapping_unloads.retain(|unload| !unload.projected_kernel);
+        self.mapping_unloads_by_id.clear();
+        for unload in &self.mapping_unloads {
+            self.mapping_unloads_by_id.entry(unload.id()).or_default().push(*unload);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn add_kernel_mapping_unload(&mut self, mut unload: ExportMappingUnload) {
+        unload.projected_kernel = true;
+        self.add_mapping_unload(unload);
     }
 
     pub fn add_mapping_unload(

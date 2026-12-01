@@ -18,7 +18,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 
 /// The kind of kernel dynamic code a symbol describes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KernelDynamicSymbolKind {
     /// A JIT compiled BPF program (or subprogram).
     Bpf,
@@ -231,6 +231,14 @@ impl KernelDynamicSymbols {
         address: u64,
         len: u64) -> bool {
         len != 0 && address.checked_add(len).is_some()
+    }
+
+    pub(crate) fn has_open_identity(
+        &self, address: u64, len: u64, kind: KernelDynamicSymbolKind, name_id: usize) -> bool {
+        self.open.get(&address).is_some_and(|index| {
+            let symbol = &self.symbols[*index];
+            symbol.len == len && symbol.kind == kind && symbol.name_id == name_id
+        })
     }
 
     fn close(

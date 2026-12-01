@@ -1608,6 +1608,13 @@ impl ExportMachineOSHooks for ExportMachine {
         &mut self,
         kernel_symbols: &mut impl ExportSymbolReader) {
         self.apply_pending_kernel_dynamic_symbols();
+        for process in self.procs.values_mut() {
+            process.clear_kernel_mappings();
+        }
+        let used_mapping_ids: HashSet<usize> = self.procs.values()
+            .flat_map(|process| process.mappings().iter().map(|mapping| mapping.id())
+                .chain(process.mapping_unloads().iter().map(|unload| unload.id())))
+            .collect();
 
         // Cached kernel symbol for in-memory matching.
         // name_id is interned once in Phase 2 so Phase 3 does not pay the
@@ -1761,14 +1768,9 @@ impl ExportMachineOSHooks for ExportMachine {
         generations.sort_by_key(|symbol| (symbol.load_time(), symbol.start()));
 
         /* Sampled addresses inside any generation, which need time scoping */
-        let mut dynamic_addrs: HashSet<u64> = HashSet::new();
-
-        for generation in &generations {
-            let first = all_addrs.partition_point(|addr| *addr < generation.start());
-            let last = all_addrs.partition_point(|addr| *addr <= generation.end());
-
-            dynamic_addrs.extend(all_addrs[first..last].iter().copied());
-        }
+        let dynamic_addrs: HashSet<u64> = all_addrs.iter().copied()
+            .filter(|addr| dynamic_ranges.any_contains(*addr))
+            .collect();
 
         let vmlinux_id = self.strings.to_id("vmlinux");
         let bpf_id = self.strings.to_id("[bpf]");
@@ -1791,6 +1793,9 @@ impl ExportMachineOSHooks for ExportMachine {
                 continue;
             }
 
+            while used_mapping_ids.contains(&self.map_index) {
+                self.map_index += 1;
+            }
             let mut kernel = ExportMapping::new(
                 0,
                 vmlinux_id,
@@ -1835,7 +1840,7 @@ impl ExportMachineOSHooks for ExportMachine {
                     kernel.id(), kernel.start(), added);
             }
 
-            proc.add_mapping(kernel);
+            proc.add_kernel_mapping(kernel);
 
             if generations.is_empty() {
                 continue;
@@ -1867,6 +1872,9 @@ impl ExportMachineOSHooks for ExportMachine {
             for (gen_index, generation) in generations.iter().enumerate() {
                 let unload_time = generation.unload_time();
                 if mark_live_kernel_samples(&ip_times, &mut states, generation, gen_index) {
+                    while used_mapping_ids.contains(&self.map_index) {
+                        self.map_index += 1;
+                    }
                     let mapping_id = self.map_index;
                     let filename_id = match self.strings.from_id(generation.name_id()) {
                         Ok(name) if generation.kind() == KernelDynamicSymbolKind::Bpf ||
@@ -1895,11 +1903,11 @@ impl ExportMachineOSHooks for ExportMachine {
                             generation.start(),
                             generation.end()));
 
-                    proc.add_mapping(mapping);
+                    proc.add_kernel_mapping(mapping);
                     emitted.push(gen_index);
 
                     if let Some(unload_time) = unload_time {
-                        proc.add_mapping_unload(
+                        proc.add_kernel_mapping_unload(
                             ExportMappingUnload::new(
                                 unload_time,
                                 mapping_id,
@@ -3101,6 +3109,7 @@ mod tests {
             name_is_exact: true,
             tag_is_known: true,
         }], u64::MAX, true);
+        machine.apply_pending_kernel_dynamic_symbols();
         machine.kernel_dynamic_symbols.apply_snapshots();
         assert_eq!(None, machine.kernel_dynamic_symbols().find(BPF_X, SEC));
         assert_eq!(2 * SEC, machine.kernel_dynamic_symbols().find(BPF_X, 3 * SEC).unwrap().load_time());
@@ -3247,6 +3256,58 @@ mod tests {
         let mut kallsyms = KallsymsMock::new(vec![]);
         machine.add_kernel_mappings_with(&mut kallsyms);
         assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn manual_and_perf_lifecycle_records_are_reconciled_together() {
+        let mut machine = kernel_test_machine();
+        machine.queue_kernel_dynamic_symbol(SEC, BPF_X, 64,
+            KernelDynamicSymbolKind::Bpf, false, "[bpf] a");
+        machine.add_kernel_dynamic_symbol(2 * SEC, BPF_X, 64,
+            KernelDynamicSymbolKind::Bpf, true, "[bpf] a");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn refreshing_kernel_mappings_replaces_old_projections() {
+        let mut machine = kernel_test_machine();
+        let filename = machine.intern("manual");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        machine.procs.get_mut(&10).unwrap().add_mapping(
+            ExportMapping::new(0, filename, 100, 199, 0, false, 0, UnwindType::DWARF));
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] a");
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] a");
+        for _ in 0..2 {
+            machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+            let process = machine.find_process(10).unwrap();
+            assert_eq!(Some(0), process.find_mapping(100, Some(3 * SEC)).map(|mapping| mapping.id()));
+            assert_eq!(3, process.mappings().len());
+            assert_eq!(1, process.mapping_unloads().len());
+            assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        }
+    }
+
+    #[test]
+    fn same_time_lifecycle_pairs_do_not_leave_replacements_live() {
+        let mut machine = kernel_test_machine();
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, false, "[bpf] new");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] old");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] new");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] old".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
         assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
     }
 

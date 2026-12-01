@@ -25,6 +25,8 @@ pub struct ExportMapping {
     unwind_type: UnwindType,
     node: Option<ExportDevNode>,
     symbols: Vec<ExportSymbol>,
+    #[cfg(target_os = "linux")]
+    pub(crate) projected_kernel: bool,
 }
 
 impl Ord for ExportMapping {
@@ -106,6 +108,8 @@ impl ExportMapping {
             unwind_type,
             node: None,
             symbols: Vec::new(),
+            #[cfg(target_os = "linux")]
+            projected_kernel: false,
         }
     }
 
