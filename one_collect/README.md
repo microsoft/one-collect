@@ -34,7 +34,9 @@ to the thread-group leader's exit and logs a warning. Samples queued on another
 CPU are checked without consuming that CPU's events. A missing sample may have
 been lost or filtered. A leader can exit before its workers, so this fallback
 can report an early process exit and discard unwind state while workers are
-still running.
+still running. To reject delayed events from an older process with a reused PID,
+tracking retains the latest observed fork time for each PID until the session
+ends; memory use therefore grows with the number of distinct observed PIDs.
 
 ## Pre-release software
 

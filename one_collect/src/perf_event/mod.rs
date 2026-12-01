@@ -387,6 +387,7 @@ pub struct PerfSession {
     process_exit_configured: bool,
     process_exit_observed: HashSet<(u32, u32)>,
     process_exit_claimed: HashSet<(u32, u32, u64)>,
+    // Keep the latest fork time after exit to reject older records on other CPUs.
     process_exit_generations: HashMap<u32, u64>,
     process_exit_missing_warned: bool,
     fork_event: Event,
@@ -1273,7 +1274,6 @@ impl PerfSession {
                                     &pid.to_ne_bytes(),
                                     &mut self.errors);
                                 self.log_errors(&self.process_exit_event);
-                                self.process_exit_generations.remove(&pid);
                             }
                         },
                         _ => warn!("Incomplete sched_process_exit sample"),
@@ -1419,7 +1419,6 @@ impl PerfSession {
                                     &pid.to_ne_bytes(),
                                     &mut self.errors);
                                 self.log_errors(&self.process_exit_event);
-                                self.process_exit_generations.remove(&pid);
                             }
                         }
                     } else {
@@ -1530,7 +1529,6 @@ impl PerfSession {
                     &pid.to_ne_bytes(),
                     &mut self.errors);
                 self.log_errors(&self.process_exit_event);
-                self.process_exit_generations.remove(&pid);
                 self.errors.clear();
             }
         }
@@ -2040,6 +2038,29 @@ mod tests {
         assert!(!session.process_exit_missing_warned);
         parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 30, 1));
         assert_eq!(&*exits.borrow(), &[(123, 30)]);
+        parse_test_record(&mut session, &test_exit_sample(42, 123, 789, 15, 1));
+        parse_test_record(&mut session, &test_exit_record(123, 123, 16));
+        assert_eq!(&*exits.borrow(), &[(123, 30)]);
+    }
+
+    #[test]
+    fn process_exit_fallback_keeps_reused_pid_generation() {
+        for tracepoint in [false, true] {
+            let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
+            let exits = observe_process_exits(&mut session);
+            if tracepoint {
+                session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
+            }
+            let mut fork = test_exit_record(123, 123, 20);
+            fork[..4].copy_from_slice(&abi::PERF_RECORD_FORK.to_ne_bytes());
+            parse_test_record(&mut session, &fork);
+            parse_test_record(&mut session, &test_exit_record(123, 123, 22));
+            parse_test_record(&mut session, &test_exit_record(123, 123, 12));
+            if tracepoint {
+                parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 11, 1));
+            }
+            assert_eq!(&*exits.borrow(), &[(123, 22)]);
+        }
     }
 
     #[test]
