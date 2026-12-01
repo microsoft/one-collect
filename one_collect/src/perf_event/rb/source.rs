@@ -658,6 +658,23 @@ impl RingBufDataSource {
         ring_bufs.retain(|id, _| before.contains(id));
     }
 
+    fn add_process_exit_tasks(
+        pids: &[i32],
+        ring_bufs: &mut HashMap<u64, CpuRingBuf>,
+        mut add: impl FnMut(i32, &mut HashMap<u64, CpuRingBuf>) -> IOResult<()>) -> IOResult<()> {
+        for &pid in pids {
+            let before = ring_bufs.keys().copied().collect();
+            if let Err(error) = add(pid, ring_bufs) {
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+                Self::remove_new_bufs(ring_bufs, &before);
+                debug!("Process-exit target disappeared: tid={}", pid);
+            }
+        }
+        Ok(())
+    }
+
     fn tasks_for_pids(pids: &mut Vec<i32>) {
         let mut tasks = HashSet::new();
 
@@ -1237,17 +1254,42 @@ impl PerfDataSource for RingBufDataSource {
     fn add_process_exit_tracepoint(
         &mut self,
         event: &Event) -> IOResult<Vec<u64>> {
-        let use_default = self.event_builder.is_none();
-        if use_default {
-            self.event_builder = Some(RingBufBuilder::for_tracepoint());
+        let mut default_builder = RingBufBuilder::for_tracepoint();
+        let mut common = self.event_builder.as_mut()
+            .unwrap_or(&mut default_builder)
+            .build(event.id() as u64);
+        if event.has_no_callstack_flag() {
+            common = common.without_callstack();
         }
-
+        let target_cpus = if event.has_no_cpu_mask_flag() { &None } else { &self.target_cpus };
+        let filter = event.extension().perf_filter()
+            .map(std::ffi::CString::new)
+            .transpose()
+            .map_err(|_| io_error("Invalid perf filter string"))?;
         let before: HashSet<u64> = self.ring_bufs.keys().copied().collect();
-        let result = self.add_event(event);
-        if use_default {
-            self.event_builder = None;
+        let mut target_pids = self.target_pids.clone();
+        if let Some(pids) = &mut target_pids {
+            Self::tasks_for_pids(pids);
         }
-        result?;
+        let result = (|| -> IOResult<()> {
+            match target_pids {
+                None => Self::add_cpu_bufs(
+                    None, target_cpus, &self.leader_ids, &mut self.ring_bufs, &common, None)?,
+                Some(pids) => Self::add_process_exit_tasks(
+                    &pids, &mut self.ring_bufs, |pid, ring_bufs| {
+                        Self::add_cpu_bufs(
+                            Some(pid), target_cpus, &self.leader_ids, ring_bufs, &common, None)
+                    })?,
+            }
+            if let Some(filter) = &filter {
+                Self::set_new_bufs_filter(&self.ring_bufs, &before, |buf| buf.set_filter(filter))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            Self::remove_new_bufs(&mut self.ring_bufs, &before);
+            return Err(error);
+        }
         let ids: Vec<u64> = self.ring_bufs.keys()
             .filter(|id| !before.contains(id))
             .copied()
@@ -1634,6 +1676,22 @@ mod tests {
 
         assert!(source.add_process_exit_tracepoint(&event).unwrap().is_empty());
         assert!(source.event_builder.is_none());
+    }
+
+    #[test]
+    fn process_exit_registration_skips_departed_tasks_only() {
+        let attributes = Rc::new(RingBufBuilder::common_attributes());
+        let mut bufs = HashMap::new();
+        bufs.insert(1, CpuRingBuf::new(0, attributes.clone()));
+        RingBufDataSource::add_process_exit_tasks(
+            &[2, 3], &mut bufs, |pid, bufs| {
+                bufs.insert(pid as u64, CpuRingBuf::new(0, attributes.clone()));
+                if pid == 2 { Err(IOError::from_raw_os_error(libc::ESRCH)) } else { Ok(()) }
+            }).unwrap();
+        assert_eq!(bufs.keys().copied().collect::<HashSet<_>>(), HashSet::from([1, 3]));
+        let error = RingBufDataSource::add_process_exit_tasks(
+            &[4], &mut bufs, |_, _| Err(IOError::from_raw_os_error(libc::EACCES))).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
     }
 
     #[test]
