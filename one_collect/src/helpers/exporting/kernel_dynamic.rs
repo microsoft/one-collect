@@ -15,7 +15,7 @@
 //! resolved against the code that was actually present when they were taken.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The kind of kernel dynamic code a symbol describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,6 +156,7 @@ pub struct KernelDynamicSymbols {
     snapshots: Vec<SnapshotSymbol>,
     /* Preserve point observations if an inferred lifetime is later discarded. */
     snapshot_observations: Vec<(usize, u64)>,
+    uncertain_ranges: HashSet<(u64, u64)>,
     range_index: OnceCell<KernelDynamicRangeIndex>,
     stats: KernelDynamicSymbolStats,
 }
@@ -167,8 +168,8 @@ pub(crate) struct KernelDynamicRangeIndex {
 }
 
 impl KernelDynamicRangeIndex {
-    fn make_ranges<'a>(symbols: impl Iterator<Item = &'a KernelDynamicSymbol>) -> Vec<(u64, u64, u64)> {
-        let mut ranges: Vec<_> = symbols.map(|symbol| (symbol.start(), symbol.end(), 0)).collect();
+    fn make_ranges(extents: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64, u64)> {
+        let mut ranges: Vec<_> = extents.map(|(start, end)| (start, end, 0)).collect();
         ranges.sort_unstable_by_key(|range| range.0);
         let mut max_end = 0;
         for range in &mut ranges {
@@ -220,9 +221,37 @@ impl KernelDynamicSymbols {
 
     pub(crate) fn range_index(&self) -> &KernelDynamicRangeIndex {
         self.range_index.get_or_init(|| KernelDynamicRangeIndex {
-            ranges: KernelDynamicRangeIndex::make_ranges(self.symbols.iter()),
-            open: KernelDynamicRangeIndex::make_ranges(self.open.values().map(|index| &self.symbols[*index])),
+            ranges: KernelDynamicRangeIndex::make_ranges(
+                self.symbols.iter().map(|symbol| (symbol.start(), symbol.end()))
+                    .chain(self.uncertain_ranges.iter().copied())),
+            open: KernelDynamicRangeIndex::make_ranges(
+                self.open.values().map(|index| {
+                    let symbol = &self.symbols[*index];
+                    (symbol.start(), symbol.end())
+                })),
         })
+    }
+
+    pub(crate) fn mask_uncertain_range(&mut self, start: u64, len: u64) {
+        if Self::valid_extent(start, len) {
+            self.uncertain_ranges.insert((start, start + len - 1));
+            self.range_index.take();
+        }
+    }
+
+    pub(crate) fn has_uncertain_ranges(&self) -> bool {
+        !self.uncertain_ranges.is_empty()
+    }
+
+    /// With known ring loss, even a same-timestamp sample can precede an
+    /// observation or follow a missing transition on another CPU.
+    pub(crate) fn discard_uncertain_lifetimes(&mut self) {
+        self.symbols.clear();
+        self.snapshots.clear();
+        self.snapshot_observations.clear();
+        self.open.clear();
+        self.uncertain_ranges.clear();
+        self.range_index.take();
     }
 
     pub(crate) fn stats_mut(&mut self) -> &mut KernelDynamicSymbolStats { &mut self.stats }

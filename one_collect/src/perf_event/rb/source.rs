@@ -316,6 +316,9 @@ impl RingBufSessionBuilder {
         self.cswitch_builder.replace(builder)
     }
 
+    /// Configure BPF output events. Attaching a perf event array to a
+    /// session targeting multiple tasks, including threads in one process,
+    /// returns an error because the array has only one entry per CPU.
     pub fn with_bpf_events(
         &mut self,
         builder: RingBufBuilder<Bpf>) -> Self {
@@ -434,6 +437,14 @@ impl RingBufSessionBuilder {
     }
 
     pub fn build(&mut self) -> IOResult<PerfSession> {
+        self.build_inner(false)
+    }
+
+    pub(crate) fn build_for_environment_capture(&mut self) -> IOResult<PerfSession> {
+        self.build_inner(true)
+    }
+
+    fn build_inner(&mut self, reserve_environment: bool) -> IOResult<PerfSession> {
         debug!(
             "RingBufSessionBuilder::build: pages={}, target_pids={:?}",
             self.pages, self.target_pids
@@ -496,7 +507,7 @@ impl RingBufSessionBuilder {
             self.soft_page_faults_builder.take(),
             self.hard_page_faults_builder.take());
 
-        source.build()?;
+        source.build(reserve_environment)?;
 
         let mut session = PerfSession::new(Box::new(source));
 
@@ -521,6 +532,7 @@ pub struct RingBufDataSource {
     leader_ids: HashMap<u32, u64>,
     ring_bufs: HashMap<u64, CpuRingBuf>,
     ksymbol_buf_ids: HashSet<u64>,
+    environment_fds: Vec<File>,
     system_wide_ksymbols: bool,
     pages: usize,
     enabled: bool,
@@ -559,6 +571,7 @@ impl RingBufDataSource {
             leader_ids: HashMap::new(),
             ring_bufs: HashMap::new(),
             ksymbol_buf_ids: HashSet::new(),
+            environment_fds: Vec::new(),
             system_wide_ksymbols: false,
             pages,
             target_pids,
@@ -771,7 +784,19 @@ impl RingBufDataSource {
         }
     }
 
-    fn build(&mut self) -> IOResult<()> {
+    fn reserve_environment_fds(
+        mut open: impl FnMut() -> IOResult<File>) -> IOResult<Vec<File>> {
+        // /proc enumeration holds a directory open while reading one process file.
+        let mut fds = Vec::with_capacity(2);
+        for _ in 0..2 {
+            fds.push(open().map_err(|err| IOError::new(
+                err.kind(),
+                format!("Unable to reserve descriptors for startup process metadata: {}", err)))?);
+        }
+        Ok(fds)
+    }
+
+    fn build(&mut self, reserve_environment: bool) -> IOResult<()> {
         debug!(
             "RingBufDataSource::build: pages={}, target_pids={:?}",
             self.pages, self.target_pids
@@ -793,6 +818,12 @@ impl RingBufDataSource {
             },
             None => { &empty_pids },
         };
+
+        // Reserve before leaders as well as optional KSYMBOL descriptors, so
+        // later setup cannot consume the slots needed by capture_environment.
+        if reserve_environment {
+            self.environment_fds = Self::reserve_environment_fds(|| File::open("/dev/null"))?;
+        }
 
         let kernel_builder = self.kernel_builder
             .get_or_insert_with(RingBufBuilder::for_kernel);
@@ -1203,6 +1234,10 @@ impl RingBufDataSource {
 }
 
 impl PerfDataSource for RingBufDataSource {
+    fn take_environment_fds(&mut self) -> Vec<File> {
+        std::mem::take(&mut self.environment_fds)
+    }
+
     fn enable(&mut self) -> IOResult<()> {
         self.enable()
     }
@@ -1239,7 +1274,7 @@ impl PerfDataSource for RingBufDataSource {
             if self.target_pids.as_ref().is_some_and(|pids| pids.len() > 1) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "BPF output cannot target multiple processes with one perf event array"));
+                    "BPF output cannot target multiple tasks or threads with one perf event array"));
             }
             debug!("create_bpf_files: creating BPF event buffers");
 
@@ -1605,7 +1640,7 @@ mod tests {
     use super::*;
 
     use std::io::Read;
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixStream as KsymbolUnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1616,6 +1651,133 @@ mod tests {
         let mut buf = CpuRingBuf::new(0, attributes);
         buf.fd = Some(descriptor.into_raw_fd());
         (buf, peer)
+    }
+
+    #[test]
+    fn environment_reservation_failure_closes_partial_reservation() {
+        let (descriptor, mut peer) = KsymbolUnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut descriptor = Some(File::from(OwnedFd::from(descriptor)));
+        let mut attempts = 0;
+        let result = RingBufDataSource::reserve_environment_fds(|| {
+            attempts += 1;
+            match descriptor.take() {
+                Some(file) => Ok(file),
+                None => Err(IOError::from_raw_os_error(libc::EMFILE)),
+            }
+        });
+
+        let error = result.unwrap_err();
+        assert_eq!(IOError::from_raw_os_error(libc::EMFILE).kind(), error.kind());
+        assert!(error.to_string().contains("reserve descriptors for startup process metadata"));
+        assert_eq!(2, attempts);
+        assert_eq!(0, peer.read(&mut [0]).unwrap());
+    }
+
+    #[test]
+    fn environment_reservation_is_released_by_capture_worker() {
+        let mut peers = Vec::new();
+        let fds = RingBufDataSource::reserve_environment_fds(|| {
+            let (descriptor, peer) = KsymbolUnixStream::pair()?;
+            peer.set_nonblocking(true)?;
+            peers.push(peer);
+            Ok(File::from(OwnedFd::from(descriptor)))
+        }).unwrap();
+        let mut source = RingBufDataSource::new(
+            1, Some(vec![-1]), None, None, None, None, None, None, None, None);
+        source.environment_fds = fds;
+        source.in_process_ring_buf = Some(InProcessRingBuf::new(1));
+        let mut session = PerfSession::new(Box::new(source));
+
+        for peer in &mut peers {
+            assert_eq!(std::io::ErrorKind::WouldBlock, peer.read(&mut [0]).unwrap_err().kind());
+        }
+        session.spawn_capture_environment().join().unwrap();
+        for peer in &mut peers {
+            assert_eq!(0, peer.read(&mut [0]).unwrap());
+        }
+    }
+
+    #[test]
+    fn environment_reservation_survives_required_fd_retry() {
+        let mut peers = Vec::new();
+        let fds = RingBufDataSource::reserve_environment_fds(|| {
+            let (descriptor, peer) = KsymbolUnixStream::pair()?;
+            peer.set_nonblocking(true)?;
+            peers.push(peer);
+            Ok(File::from(OwnedFd::from(descriptor)))
+        }).unwrap();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.environment_fds = fds;
+        let (optional, mut optional_peer) = test_open_buf(Rc::new(RingBufBuilder::common_attributes()));
+        source.ring_bufs.insert(1, optional);
+        source.ksymbol_buf_ids.insert(1);
+        let mut attempts = 0;
+        RingBufDataSource::add_required_bufs(
+            &mut source.ring_bufs, &mut source.ksymbol_buf_ids, true, "test required event",
+            |_| {
+                attempts += 1;
+                for peer in &mut peers {
+                    assert_eq!(std::io::ErrorKind::WouldBlock, peer.read(&mut [0]).unwrap_err().kind());
+                }
+                if attempts == 1 {
+                    Err(IOError::from_raw_os_error(libc::EMFILE))
+                } else {
+                    assert_eq!(0, optional_peer.read(&mut [0]).unwrap());
+                    Ok(())
+                }
+            }).unwrap();
+        assert_eq!(2, attempts);
+        drop(source.take_environment_fds());
+        for peer in &mut peers {
+            assert_eq!(0, peer.read(&mut [0]).unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "run separately with a low process-local RLIMIT_NOFILE"]
+    fn environment_reservation_under_real_fd_exhaustion() {
+        unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(0, libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit));
+            assert!(limit.rlim_cur <= 128, "run with ulimit -n 64");
+        }
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.environment_fds = RingBufDataSource::reserve_environment_fds(
+            || File::open("/dev/null")).unwrap();
+        let (optional, _peer) = test_open_buf(Rc::new(RingBufBuilder::common_attributes()));
+        source.ring_bufs.insert(1, optional);
+        source.ksymbol_buf_ids.insert(1);
+        let mut fillers = Vec::new();
+        loop {
+            match File::open("/dev/null") {
+                Ok(file) => fillers.push(file),
+                Err(err) => {
+                    assert_eq!(Some(libc::EMFILE), err.raw_os_error());
+                    break;
+                },
+            }
+        }
+
+        let mut attempts = 0;
+        let (_, required) = RingBufDataSource::add_required_bufs(
+            &mut source.ring_bufs, &mut source.ksymbol_buf_ids, true, "test required event",
+            |_| {
+                attempts += 1;
+                File::open("/dev/null")
+            }).unwrap();
+        assert_eq!(2, attempts);
+        assert_eq!(2, source.environment_fds.len());
+        assert_eq!(Some(libc::EMFILE), File::open("/dev/null").unwrap_err().raw_os_error());
+
+        drop(source.take_environment_fds());
+        let _proc = std::fs::read_dir("/proc").unwrap();
+        let _comm = File::open("/proc/self/comm").unwrap();
+        assert_eq!(Some(libc::EMFILE), File::open("/dev/null").unwrap_err().raw_os_error());
+        drop((required, fillers));
     }
 
     #[test]
@@ -1732,6 +1894,7 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
+        assert!(err.to_string().contains("tasks or threads"));
         assert!(source.ring_bufs.is_empty());
     }
 
@@ -2248,7 +2411,7 @@ mod tests {
             None,
             None);
 
-        source.build().unwrap();
+        source.build(false).unwrap();
 
         let base = source.ring_bufs.len();
 

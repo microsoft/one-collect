@@ -274,6 +274,10 @@ pub trait PerfDataSource {
     /// Returns None if no in-process ring buffer is available.
     fn take_in_process_writer(
         &mut self) -> Option<rb::InProcessRingBufWriter> { None }
+
+    /// Transfer the startup environment-capture descriptor reservation.
+    #[doc(hidden)]
+    fn take_environment_fds(&mut self) -> Vec<File> { Vec::new() }
 }
 
 /// Opaque per-CPU drain handle returned by
@@ -381,6 +385,7 @@ pub struct PerfSession {
     fork_event: Event,
     mmap_event: Event,
     ksymbol_event: Event,
+    malformed_ksymbol_records: bool,
     lost_samples_event: Event,
     cswitch_event: Event,
     soft_page_fault_event: Event,
@@ -487,6 +492,7 @@ impl PerfSession {
             fork_event: events::fork(),
             mmap_event: events::mmap(),
             ksymbol_event: events::ksymbol(),
+            malformed_ksymbol_records: false,
             lost_samples_event: events::lost_samples(),
             cswitch_event: events::cswitch(),
             drop_event: Event::new(0, "__session_drop".into()),
@@ -554,6 +560,10 @@ impl PerfSession {
 
     pub fn ksymbol_event(&mut self) -> &mut Event {
         &mut self.ksymbol_event
+    }
+
+    pub(crate) fn has_malformed_ksymbol_records(&self) -> bool {
+        self.malformed_ksymbol_records
     }
 
     pub fn lost_samples_event(&mut self) -> &mut Event {
@@ -947,6 +957,7 @@ impl PerfSession {
             let body = end.and_then(|end| perf_data.raw_data.get(abi::Header::data_offset()..end));
             if !body.is_some_and(|body| body.len() > 16 && body[16..].contains(&0)) {
                 warn!("Ignoring malformed KSYMBOL record: invalid body or sample trailer");
+                self.malformed_ksymbol_records = true;
                 return Ok(true);
             }
             end
@@ -1435,6 +1446,7 @@ impl PerfSession {
     pub fn spawn_capture_environment(
         &mut self) -> std::thread::JoinHandle<()> {
         let writer = self.source.take_in_process_writer();
+        let environment_fds = self.source.take_environment_fds();
 
         let mut pid_lookup = None;
 
@@ -1452,6 +1464,8 @@ impl PerfSession {
         let captures_all = self.capture_env_options.all_mmaps();
 
         std::thread::spawn(move || {
+            // Release in the worker, immediately before it opens /proc.
+            drop(environment_fds);
             if let Some(mut writer) = writer {
                 debug!("capture_environment thread: starting");
                 Self::write_environment_comms(&pid_lookup, &mut writer);
@@ -1958,6 +1972,7 @@ mod tests {
 
         session.parse_all().unwrap();
 
+        assert!(!session.has_malformed_ksymbol_records());
         let seen = seen.borrow();
 
         assert_eq!(3, seen.len());
@@ -2008,6 +2023,7 @@ mod tests {
             Ok(())
         });
         session.parse_all().unwrap();
+        assert!(session.has_malformed_ksymbol_records());
         assert_eq!(&["valid"], seen.borrow().as_slice());
     }
 

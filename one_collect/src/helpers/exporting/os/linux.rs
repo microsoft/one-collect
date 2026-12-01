@@ -828,6 +828,7 @@ pub(crate) struct OSExportMachine {
     va_offsets: HashMap<ExportDevNode, u64>,
     path_buf: Writable<PathBuf>,
     bpf_lifecycle_unavailable: bool,
+    bpf_lifecycle_loss: bool,
 }
 
 impl OSExportMachine {
@@ -838,6 +839,7 @@ impl OSExportMachine {
             va_offsets: HashMap::new(),
             path_buf: Writable::new(PathBuf::new()),
             bpf_lifecycle_unavailable: false,
+            bpf_lifecycle_loss: false,
         }
     }
 
@@ -942,7 +944,9 @@ impl OSExportMachine {
                 lost_field,
                 data.event_data())?;
 
-            loss_machine.borrow().add_lost_events(lost);
+            let mut machine = loss_machine.borrow_mut();
+            machine.add_lost_events(lost);
+            machine.os.bpf_lifecycle_loss |= lost != 0;
 
             Ok(())
         });
@@ -1656,16 +1660,22 @@ impl ExportMachineOSHooks for ExportMachine {
         let mut all_addrs: Vec<u64> = all_addrs_set.into_iter().collect();
         all_addrs.sort();
 
-        let strings = &self.strings;
-        self.kernel_dynamic_symbols.apply_snapshots_with(
-            |left, right| {
-                match (strings.from_id(left), strings.from_id(right)) {
-                    (Ok(left), Ok(right)) => bpf_identity_tag(left).zip(bpf_identity_tag(right))
-                        .is_some_and(|(left, right)| left == right),
-                    _ => false,
-                }
-            },
-            |name| matches!(strings.from_id(name), Ok("[bpf] ")));
+        if self.os.bpf_lifecycle_loss {
+            warn!("Incomplete BPF lifecycle records; \
+                dynamic lifetimes and final kernel symbols will not be attributed");
+            self.kernel_dynamic_symbols.discard_uncertain_lifetimes();
+        } else {
+            let strings = &self.strings;
+            self.kernel_dynamic_symbols.apply_snapshots_with(
+                |left, right| {
+                    match (strings.from_id(left), strings.from_id(right)) {
+                        (Ok(left), Ok(right)) => bpf_identity_tag(left).zip(bpf_identity_tag(right))
+                            .is_some_and(|(left, right)| left == right),
+                        _ => false,
+                    }
+                },
+                |name| matches!(strings.from_id(name), Ok("[bpf] ")));
+        }
 
         let dynamic = &self.kernel_dynamic_symbols;
         let dynamic_ranges = dynamic.range_index();
@@ -1704,6 +1714,11 @@ impl ExportMachineOSHooks for ExportMachine {
             let mut end = kernel_symbols.end();
             let mut in_dynamic_range = false;
 
+            // Lost registrations can also make a final native kallsyms
+            // range cover an unobserved, now-unloaded dynamic image.
+            if self.os.bpf_lifecycle_loss {
+                continue;
+            }
             if self.os.bpf_lifecycle_unavailable &&
                 kernel_symbols.name().starts_with("[bpf]") {
                 continue;
@@ -1721,7 +1736,7 @@ impl ExportMachineOSHooks for ExportMachine {
                 continue;
             }
 
-            if !dynamic.is_empty() {
+            if !dynamic.is_empty() || dynamic.has_uncertain_ranges() {
                 /*
                  * Code still loaded that we saw register is described by
                  * its generation, which has an exact extent and lifetime.
@@ -2602,7 +2617,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
 
         let mut builder = self.run_build_hooks(builder)?;
 
-        let mut session = builder.build()?;
+        let mut session = builder.build_for_environment_capture()?;
 
         let exporter = session.build_exporter(settings)?;
 
@@ -2618,38 +2633,46 @@ impl UniversalExporterOSHooks for UniversalExporter {
                 let system_wide_ksymbols = session.has_system_wide_ksymbols();
                 exporter.borrow_mut().os.bpf_lifecycle_unavailable =
                     ksymbol_records_supported() && !system_wide_ksymbols;
-                let snapshot = if system_wide_ksymbols {
-                    let cancelled = Arc::clone(&cancellation.0);
-                    Some(scope.spawn(move || loaded_bpf_functions(&cancelled)))
-                } else {
-                    if ksymbol_records_supported() {
-                        warn!("Skipping BPF snapshot because system-wide kernel symbol \
-                            lifecycle collection was unavailable");
-                    }
-                    None
-                };
-
                 /* Capture environment while perf rings are being consumed. */
                 let env_handle = session.spawn_capture_environment();
-                let result = session.parse_until(until);
+                if !system_wide_ksymbols && ksymbol_records_supported() {
+                    warn!("Skipping BPF snapshot because system-wide kernel symbol \
+                        lifecycle collection was unavailable");
+                }
+                let cancelled = Arc::clone(&cancellation.0);
+                let snapshot = scope.spawn(move || -> anyhow::Result<Option<Vec<LoadedBpfFunction>>> {
+                    env_handle.join().map_err(|_| anyhow::anyhow!("Environment capture thread panicked"))?;
+                    if system_wide_ksymbols {
+                        Ok(loaded_bpf_functions(&cancelled))
+                    } else {
+                        Ok(None)
+                    }
+                });
+                let mut result = session.parse_until(until);
                 // The worker can finish a batch after recording stops.
                 let snapshot_stop_time = ExportMachine::qpc_time();
-                let snapshot_completed = snapshot.as_ref().is_some_and(|handle| handle.is_finished());
+                let snapshot_completed = snapshot.is_finished();
                 cancellation.0.store(true, Ordering::Relaxed);
-                result?;
-                session.disable()?;
-                exporter.borrow_mut().mark_end();
-
-                while !env_handle.is_finished() ||
-                    snapshot.as_ref().is_some_and(|handle| !handle.is_finished()) {
-                    session.parse_all()?;
+                let disable_result = session.disable();
+                if disable_result.is_ok() {
+                    exporter.borrow_mut().mark_end();
                 }
 
-                let _ = env_handle.join();
-                if let Some(handle) = snapshot {
-                    let functions = handle.join().map_err(|_| {
-                        anyhow::anyhow!("BPF snapshot thread panicked")
-                    })?;
+                while !snapshot.is_finished() {
+                    if let Err(err) = session.parse_all() {
+                        if result.is_ok() {
+                            result = Err(err);
+                        }
+                    }
+                }
+
+                let snapshot_result = snapshot.join().map_err(|_| {
+                    anyhow::anyhow!("BPF snapshot thread panicked")
+                });
+                result?;
+                disable_result?;
+                let functions = snapshot_result??;
+                if system_wide_ksymbols {
                     if let Some(functions) = functions {
                         if !snapshot_completed {
                             warn!("BPF snapshot did not complete before recording stopped; \
@@ -2662,6 +2685,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
                     }
                 }
                 session.parse_all()?;
+                exporter.borrow_mut().os.bpf_lifecycle_loss |= session.has_malformed_ksymbol_records();
                 Ok(())
             })?;
 
@@ -2807,6 +2831,17 @@ mod tests {
         session.parse_all().unwrap();
 
         assert_eq!(8, exporter.borrow().lost_events());
+        assert!(exporter.borrow().os.bpf_lifecycle_loss);
+    }
+
+    #[test]
+    fn lost_hardware_samples_do_not_imply_lost_lifecycle_records() {
+        let source = LostDataSource::new(vec![lost_record(PERF_RECORD_LOST_SAMPLES, &[5])]);
+        let mut session = PerfSession::new(Box::new(source));
+        let exporter = session.build_exporter(ExportSettings::new(CallstackHelper::new())).unwrap();
+        session.parse_all().unwrap();
+        assert_eq!(5, exporter.borrow().lost_events());
+        assert!(!exporter.borrow().os.bpf_lifecycle_loss);
     }
 
     struct KallsymsMock {
@@ -3309,6 +3344,69 @@ mod tests {
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
         assert_eq!(Some("[bpf] old".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
         assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn overlapping_trampoline_page_extents_keep_only_known_starts() {
+        let mut machine = kernel_test_machine();
+        let a = "[bpf] bpf_trampoline_1";
+        let b = "[bpf] bpf_trampoline_2";
+        add_bpf(&mut machine, SEC, BPF_X, 4096, false, a);
+        add_bpf(&mut machine, 2 * SEC, BPF_X + 128, 4096, false, b);
+        add_bpf(&mut machine, 3 * SEC, BPF_X, 4096, true, a);
+        for (time, addr) in [(2 * SEC + 1, BPF_X), (2 * SEC + 1, BPF_X + 1),
+            (3 * SEC + 1, BPF_X + 128), (3 * SEC + 1, BPF_X + 129)] {
+            add_kernel_sample(&mut machine, 10, time, &[addr]);
+        }
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![
+            (BPF_X + 1, BPF_X + 127, "unrelated"),
+            (BPF_X + 129, BPF_X + 255, "unrelated"),
+        ]));
+        assert_eq!(Some(a.to_string()), resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 1, 2 * SEC + 1));
+        assert_eq!(Some(b.to_string()), resolve_kernel(&machine, 10, BPF_X + 128, 3 * SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 129, 3 * SEC + 1));
+    }
+
+    #[test]
+    fn ring_loss_discards_lifetimes_even_at_observation_timestamps() {
+        let mut machine = kernel_test_machine();
+        machine.os.bpf_lifecycle_loss = true;
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
+            time: 3 * SEC, start: BPF_X, len: 64, name: "new".to_string(),
+            name_is_exact: true, tag_is_known: true,
+        }], u64::MAX, true);
+        for time in [SEC, SEC + 1, 2 * SEC, 3 * SEC, 3 * SEC + 1] {
+            add_kernel_sample(&mut machine, 10, time, &[BPF_X]);
+        }
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X + 1024]);
+        for _ in 0..2 {
+            machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![
+                (BPF_X, BPF_X + 63, "[bpf] final"),
+                (BPF_X + 1024, BPF_X + 1087, "native_final"),
+            ]));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, SEC));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC + 1));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 1024, 2 * SEC));
+        }
+    }
+
+    #[test]
+    fn conflicting_observations_after_loss_are_unknown() {
+        let mut machine = kernel_test_machine();
+        machine.os.bpf_lifecycle_loss = true;
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
+            time: SEC, start: BPF_X, len: 64, name: "new".to_string(),
+            name_is_exact: true, tag_is_known: true,
+        }], u64::MAX, true);
+        add_kernel_sample(&mut machine, 10, SEC, &[BPF_X]);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, SEC));
     }
 
     #[test]

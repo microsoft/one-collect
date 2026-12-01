@@ -1889,6 +1889,13 @@ impl ExportMachine {
         kind: KernelDynamicSymbolKind,
         unregister: bool,
         name: &str) {
+        let len = if name.starts_with("[bpf] bpf_trampoline_") && len != 0 &&
+            address.checked_add(len).is_some() {
+            self.kernel_dynamic_symbols.mask_uncertain_range(address, len);
+            1
+        } else {
+            len
+        };
         let name_id = self.strings.to_id(name);
         self.pending_kernel_dynamic_symbols.push(PendingKernelDynamicSymbol {
             time, address, len, kind, unregister, name_id,
