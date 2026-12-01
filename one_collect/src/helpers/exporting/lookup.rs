@@ -25,7 +25,6 @@ impl AddressLookupItem {
 #[derive(Default)]
 pub(crate) struct AddressLookup {
     lookup: Vec<AddressLookupNode>,
-    index: Vec<u32>,
 }
 
 struct AddressInterval {
@@ -47,31 +46,36 @@ impl AddressLookup {
 
     pub(crate) fn clear(&mut self) {
         self.lookup.clear();
-        self.index.clear();
     }
 
-    pub(crate) fn find(
-        &mut self,
-        address: u64) -> &[u32] {
-        self.index.clear();
+    pub(crate) fn visit(
+        &self,
+        address: u64,
+        mut visit: impl FnMut(u32)) {
         let mut next = if self.lookup.is_empty() { None } else { Some(0) };
         while let Some(node_index) = next {
             let node = &self.lookup[node_index];
             if address <= node.center {
                 for &(start, index) in &node.by_start {
                     if start > address { break; }
-                    self.index.push(index);
+                    visit(index);
                 }
                 next = node.left;
             } else {
                 for &(end, index) in &node.by_end {
                     if end < address { break; }
-                    self.index.push(index);
+                    visit(index);
                 }
                 next = node.right;
             }
         }
-        &self.index
+    }
+
+    #[cfg(test)]
+    fn find(&self, address: u64) -> Vec<u32> {
+        let mut indexes = Vec::new();
+        self.visit(address, |index| indexes.push(index));
+        indexes
     }
 
     pub(crate) fn update(

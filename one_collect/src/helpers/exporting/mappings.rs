@@ -466,24 +466,24 @@ impl ExportMappingLookup {
                 self.build_lookup();
             }
 
-            for index in self.lookup.borrow_mut().find(address) {
-                let map = &self.mappings[*index as usize];
+            self.lookup.borrow().visit(address, |index| {
+                let map = &self.mappings[index as usize];
 
                 if map.contains_ip(address) && map.time() <= time && include(map) {
                     match best {
                         Some(existing) => {
                             if Self::is_better(map, existing) {
                                 best = Some(map);
-                                best_index = *index as usize;
+                                best_index = index as usize;
                             }
                         },
                         None => {
                             best = Some(map);
-                            best_index = *index as usize;
+                            best_index = index as usize;
                         },
                     }
                 }
-            }
+            });
         } else {
             /* Minimal items, no lookup, scan range */
             for (index, map) in self.mappings.iter().enumerate() {
@@ -531,6 +531,20 @@ mod tests {
         end: u64,
         id: usize) -> ExportMapping {
         ExportMapping::new(time, 0, start, end, 0, false, id, UnwindType::Prolog)
+    }
+
+    #[test]
+    fn filtered_lookup_allows_nested_lookup() {
+        for count in [15, 16] {
+            let mut mappings = ExportMappingLookup::default();
+            for index in 0..count {
+                mappings.mappings_mut().push(new_map(0, index * 10, index * 10 + 9, index as usize));
+            }
+            let found = mappings.find_index_where(5, Some(0), |_| {
+                mappings.find(15, Some(0)).is_some()
+            });
+            assert_eq!(Some(0), found, "{count} mappings");
+        }
     }
 
     // Mock implementation of ExportSymbolReader for testing

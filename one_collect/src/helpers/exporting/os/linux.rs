@@ -1650,13 +1650,15 @@ impl ExportMachineOSHooks for ExportMachine {
         all_addrs.sort();
 
         let strings = &self.strings;
-        self.kernel_dynamic_symbols.apply_snapshots_with(|left, right| {
-            match (strings.from_id(left), strings.from_id(right)) {
-                (Ok(left), Ok(right)) => bpf_identity_tag(left).zip(bpf_identity_tag(right))
-                    .is_some_and(|(left, right)| left == right),
-                _ => false,
-            }
-        });
+        self.kernel_dynamic_symbols.apply_snapshots_with(
+            |left, right| {
+                match (strings.from_id(left), strings.from_id(right)) {
+                    (Ok(left), Ok(right)) => bpf_identity_tag(left).zip(bpf_identity_tag(right))
+                        .is_some_and(|(left, right)| left == right),
+                    _ => false,
+                }
+            },
+            |name| matches!(strings.from_id(name), Ok("[bpf] ")));
 
         let dynamic = &self.kernel_dynamic_symbols;
         let dynamic_ranges = dynamic.range_index();
@@ -3123,6 +3125,28 @@ mod tests {
         assert_eq!(Some(exact.to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
         assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 5 * SEC));
         assert_eq!(0, machine.kernel_dynamic_symbols().stats().snapshot_symbols);
+    }
+
+    #[test]
+    fn snapshot_names_bracketed_nameless_bpf_generation() {
+        let mut machine = kernel_test_machine();
+        let name = "[bpf] bpf_prog_1234567890abcdef_program";
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] ");
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 64, true, "[bpf] ");
+        add_bpf(&mut machine, 5 * SEC, BPF_X, 64, false, "[bpf] later");
+        snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
+            time: 2 * SEC, start: BPF_X, len: 64,
+            name: "bpf_prog_1234567890abcdef_program".to_string(),
+            name_is_exact: false, tag_is_known: true,
+        }], u64::MAX, true);
+        for time in [SEC + 1, 3 * SEC, 4 * SEC, 5 * SEC] {
+            add_kernel_sample(&mut machine, 10, time, &[BPF_X]);
+        }
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+        assert_eq!(Some(name.to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(Some(name.to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 4 * SEC));
+        assert_eq!(Some("[bpf] later".to_string()), resolve_kernel(&machine, 10, BPF_X, 5 * SEC));
     }
 
     #[test]

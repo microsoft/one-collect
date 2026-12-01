@@ -183,21 +183,31 @@ impl<'a> PerfData<'a> {
 pub struct PerfDataFile {
     id: u64,
     fd: i32,
+    cpu: Option<u32>,
 }
 
 impl PerfDataFile {
+    /// Creates a file whose BPF map key is its position in the returned list.
     pub fn new(
         id: u64,
         fd: i32) -> Self {
         Self {
             id,
             fd,
+            cpu: None,
         }
+    }
+
+    /// Creates a file whose BPF map key is the specified CPU.
+    pub fn for_cpu(id: u64, fd: i32, cpu: u32) -> Self {
+        Self { id, fd, cpu: Some(cpu) }
     }
 
     pub fn id(&self) -> u64 { self.id }
 
     pub fn fd(&self) -> i32 { self.fd }
+
+    pub fn cpu(&self) -> Option<u32> { self.cpu }
 }
 
 pub trait PerfDataSource {
@@ -749,23 +759,34 @@ impl PerfSession {
             }
         };
 
+        let mut keys = std::collections::HashSet::new();
+        if bpf_files.iter().enumerate().any(|(index, file)| {
+            !keys.insert(file.cpu().map_or(index as u64, u64::from))
+        }) {
+            unsafe { libc::close(fd); }
+            return Err(IOError::new(
+                std::io::ErrorKind::InvalidInput,
+                "BPF output requires at most one perf event per CPU"));
+        }
+
         let event = Writable::new(event);
 
         for (i, perf_file) in bpf_files.iter().enumerate() {
+            let key = perf_file.cpu().map_or(i as u64, u64::from);
             match set_map_element(
                 fd,
-                i as u64,
+                key,
                 (perf_file.fd()) as u64) {
                 Ok(()) => {
                     trace!(
                         "attach_to_bpf_map_fd: attached perf_file, index={}, id={}, fd={}",
-                        i, perf_file.id(), perf_file.fd()
+                        key, perf_file.id(), perf_file.fd()
                     );
                 },
                 Err(err) => {
                     warn!(
                         "attach_to_bpf_map_fd: bpf_set_map_element failed, index={}, fd={}, error={}",
-                        i, fd, err
+                        key, fd, err
                     );
                     unsafe { libc::close(fd); }
                     return Err(err);
@@ -919,6 +940,19 @@ impl PerfSession {
 
         let perf_data = perf_data.unwrap();
         let header = abi::Header::from_slice(perf_data.raw_data)?;
+        let ksymbol_body_end = if header.entry_type == abi::PERF_RECORD_KSYMBOL {
+            let trailer_size = perf_data.non_sampled_id_offsets().map_or(0, |offsets| offsets.size);
+            let end = (header.size as usize).checked_sub(trailer_size)
+                .filter(|_| header.size as usize <= perf_data.raw_data.len());
+            let body = end.and_then(|end| perf_data.raw_data.get(abi::Header::data_offset()..end));
+            if !body.is_some_and(|body| body.len() > 16 && body[16..].contains(&0)) {
+                warn!("Ignoring malformed KSYMBOL record: invalid body or sample trailer");
+                return Ok(true);
+            }
+            end
+        } else {
+            None
+        };
 
         trace!(
             "parse_perf_data: processing record, entry_type={}, size={}",
@@ -1325,7 +1359,7 @@ impl PerfSession {
 
                 self.ksymbol_event.process(
                     perf_data.raw_data,
-                    &perf_data.raw_data[offset..],
+                    &perf_data.raw_data[offset..ksymbol_body_end.unwrap()],
                     &mut self.errors);
 
                 self.log_errors(&self.ksymbol_event);
@@ -1703,7 +1737,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
 
         let mut mock = MockData::new(0, 0);
-        mock.bpf_files = vec![PerfDataFile::new(11, 101), PerfDataFile::new(12, 102)];
+        mock.bpf_files = vec![PerfDataFile::for_cpu(11, 101, 2), PerfDataFile::for_cpu(12, 102, 5)];
         let mut session = PerfSession::new(Box::new(mock));
         let (map, mut peer) = UnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
@@ -1718,7 +1752,7 @@ mod tests {
                 Ok(())
             }).unwrap();
 
-        assert_eq!(vec![(fd, 0, 101), (fd, 1, 102)], updates);
+        assert_eq!(vec![(fd, 2, 101), (fd, 5, 102)], updates);
         assert_eq!(1, session.bpf_map_files.len());
         assert_eq!(2, session.bpf_events.len());
         assert_eq!(
@@ -1726,6 +1760,26 @@ mod tests {
             peer.read(&mut [0]).unwrap_err().kind());
         drop(session);
         assert_eq!(0, peer.read(&mut [0]).unwrap());
+    }
+
+    #[test]
+    fn duplicate_bpf_output_cpu_is_rejected_before_map_updates() {
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let mut mock = MockData::new(0, 0);
+        mock.bpf_files = vec![PerfDataFile::for_cpu(11, 101, 2), PerfDataFile::for_cpu(12, 102, 2)];
+        let mut session = PerfSession::new(Box::new(mock));
+        let (map, _) = UnixStream::pair().unwrap();
+        let mut updates = 0;
+        let result = session.attach_to_bpf_map_fd_with(
+            map.into_raw_fd(),
+            Event::new(1, "bpf".into()),
+            |_, _, _| { updates += 1; Ok(()) });
+
+        assert_eq!(std::io::ErrorKind::InvalidInput, result.unwrap_err().kind());
+        assert_eq!(0, updates);
+        assert!(session.bpf_events.is_empty());
     }
 
     #[test]
@@ -1917,6 +1971,44 @@ mod tests {
             (300, 1234, 0xffffffffc0002000, 64, 2, 0,
              "bpf_trampoline_6442491234".to_string()),
             seen[2]);
+    }
+
+    #[test]
+    fn malformed_ksymbol_records_do_not_read_the_sample_trailer() {
+        let mut mock = MockData::new(
+            abi::PERF_SAMPLE_TID | abi::PERF_SAMPLE_TIME | abi::PERF_SAMPLE_ID, 0);
+        let mut attr = perf_event_attr::default();
+        attr.sample_type = mock.attr.sample_type;
+        attr.flags = abi::FLAG_SAMPLE_ID_ALL;
+        mock.attr = Rc::new(attr);
+
+        for body in [vec![0; 8], [vec![0; 16], vec![b'x'; 8]].concat()] {
+            let mut payload = body;
+            payload.extend_from_slice(&[0; 24]);
+            let mut record = Vec::new();
+            abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+            mock.push(&record);
+        }
+        let mut short_record = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &[0; 4], &mut short_record);
+        mock.push(&short_record);
+        let mut truncated = ksymbol_record(90, 1, 64, abi::PERF_RECORD_KSYMBOL_TYPE_BPF, 0, "valid");
+        let declared_size = u16::from_ne_bytes(truncated[6..8].try_into().unwrap()) + 8;
+        truncated[6..8].copy_from_slice(&declared_size.to_ne_bytes());
+        mock.push(&truncated);
+        mock.push(&ksymbol_record(100, 1, 64, abi::PERF_RECORD_KSYMBOL_TYPE_BPF, 0, "valid"));
+
+        let mut session = PerfSession::new(Box::new(mock));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let event = session.ksymbol_event();
+        let name = event.format().get_field_ref_unchecked("name[]");
+        event.add_callback(move |data| {
+            seen_cb.borrow_mut().push(data.format().get_str(name, data.event_data())?.to_string());
+            Ok(())
+        });
+        session.parse_all().unwrap();
+        assert_eq!(&["valid"], seen.borrow().as_slice());
     }
 
     #[test]

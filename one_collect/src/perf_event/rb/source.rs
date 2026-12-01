@@ -611,9 +611,10 @@ impl RingBufDataSource {
 
                     if let Some(fds) = fds.as_mut() {
                         fds.push(
-                            PerfDataFile::new(
+                            PerfDataFile::for_cpu(
                                 id,
-                                cpu_buf.fd.unwrap()));
+                                cpu_buf.fd.unwrap(),
+                                i));
                     }
 
                     debug!(
@@ -1235,6 +1236,11 @@ impl PerfDataSource for RingBufDataSource {
         &mut self,
         event: Option<&Event>) -> IOResult<Vec<PerfDataFile>> {
         if let Some(bpf_builder) = self.bpf_builder.as_mut() {
+            if self.target_pids.as_ref().is_some_and(|pids| pids.len() > 1) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "BPF output cannot target multiple processes with one perf event array"));
+            }
             debug!("create_bpf_files: creating BPF event buffers");
 
             let mut common = bpf_builder.build();
@@ -1714,6 +1720,19 @@ mod tests {
         assert!(source.has_system_wide_ksymbols());
         source.system_wide_ksymbols = false;
         assert!(!source.has_system_wide_ksymbols());
+    }
+
+    #[test]
+    fn bpf_output_rejects_multiple_targets_before_opening_buffers() {
+        let mut source = RingBufDataSource::new(
+            1, Some(vec![123, 456]), None, None, None, None, None,
+            Some(RingBufBuilder::for_bpf()), None, None);
+        let err = match source.create_bpf_files(None) {
+            Ok(_) => panic!("multiple targets should be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(std::io::ErrorKind::InvalidInput, err.kind());
+        assert!(source.ring_bufs.is_empty());
     }
 
     #[test]

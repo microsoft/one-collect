@@ -447,10 +447,13 @@ impl KernelDynamicSymbols {
     /// gap after the last observation when the transition was not recorded.
     /// A synthesized BPF name cannot disprove a matching extent and tag.
     pub fn apply_snapshots(&mut self) {
-        self.apply_snapshots_with(|_, _| false);
+        self.apply_snapshots_with(|_, _| false, |_| false);
     }
 
-    pub(crate) fn apply_snapshots_with(&mut self, same_bpf_tag: impl Fn(usize, usize) -> bool) {
+    pub(crate) fn apply_snapshots_with(
+        &mut self,
+        same_bpf_tag: impl Fn(usize, usize) -> bool,
+        unknown_bpf_name: impl Fn(usize) -> bool) {
         let mut snapshots = std::mem::take(&mut self.snapshots);
         if !snapshots.is_empty() {
             self.range_index.take();
@@ -459,11 +462,19 @@ impl KernelDynamicSymbols {
 
         for snapshot in snapshots {
             let end_exclusive = snapshot.start + snapshot.len;
+            let unnamed_observed_generation = |symbol: &KernelDynamicSymbol| {
+                symbol.kind == KernelDynamicSymbolKind::Bpf &&
+                    symbol.load_observed &&
+                    symbol.load_time <= snapshot.time &&
+                    symbol.observed_unload_time.is_some_and(|unload| snapshot.time < unload) &&
+                    unknown_bpf_name(symbol.name_id)
+            };
             let matches_snapshot = |symbol: &KernelDynamicSymbol| {
                 symbol.start == snapshot.start &&
                     symbol.len == snapshot.len &&
                     symbol.kind == snapshot.kind &&
                     (symbol.name_id == snapshot.name_id ||
+                     unnamed_observed_generation(symbol) ||
                      (!snapshot.name_is_exact && snapshot.kind == KernelDynamicSymbolKind::Bpf &&
                       (!snapshot.tag_is_known || same_bpf_tag(symbol.name_id, snapshot.name_id))))
             };
@@ -565,6 +576,9 @@ impl KernelDynamicSymbols {
             }
 
             if let Some(index) = described {
+                if unnamed_observed_generation(&self.symbols[index]) {
+                    self.symbols[index].name_id = snapshot.name_id;
+                }
                 if uncertain {
                     let end = snapshot.time + 1;
                     if self.symbols[index].unload_time.map_or(true, |unload| unload > end) {

@@ -346,7 +346,10 @@ impl ExportGraph {
                         &mut self.frames);
 
                     let time_scoped = self.frames.iter().any(|ip| {
-                        dynamic_ranges.any_contains(*ip)
+                        dynamic_ranges.any_contains(*ip) ||
+                            process.mapping_unloads().iter().any(|unload| {
+                                unload.start() <= *ip && *ip <= unload.end()
+                            })
                     });
                     let mut id = 0;
 
@@ -407,6 +410,34 @@ impl ExportGraph {
 mod tests {
     use super::*;
     use crate::helpers::exporting::formats::perf_view::PerfViewXmlFormat;
+
+    #[test]
+    fn caller_mapping_unload_invalidates_callstack_cache() {
+        let settings = ExportSettings::new(CallstackHelper::new());
+        #[cfg(target_os = "linux")]
+        let settings = settings.without_process_fs();
+        let mut machine = ExportMachine::new(settings);
+        let module = machine.strings.to_id("module");
+        let cpu = machine.sample_kind("cpu");
+        for time in [5, 15] {
+            machine.add_sample(time, MetricValue::Count(1), 1, 1, 0, cpu, &[10, 150]).unwrap();
+        }
+        let process = machine.processes_mut().next().unwrap();
+        process.add_mapping(ExportMapping::new(0, module, 100, 199, 0, false, 1, UnwindType::Prolog));
+        process.add_mapping_unload(ExportMappingUnload::new(10, 1, 100, 199));
+
+        let mut graph = ExportGraph::new();
+        graph.add_samples(&machine, machine.find_process(1).unwrap(), cpu, None);
+        let children = graph.nodes()[graph.root_node()].children();
+        assert_eq!(2, children.len());
+        let names: Vec<_> = children.iter().map(|id| {
+            let target = graph.nodes()[*id].target();
+            let resolvable = &graph.resolvables()[target.resolvable()];
+            graph.strings().from_id(resolvable.name()).unwrap()
+        }).collect();
+        assert!(names.contains(&"module"));
+        assert!(names.contains(&"Unknown"));
+    }
 
     #[test]
     fn it_works() {
