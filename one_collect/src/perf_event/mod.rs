@@ -563,6 +563,9 @@ impl PerfSession {
 
     pub(crate) fn process_exit_event(&mut self) -> &mut Event {
         self.process_exit_requested = true;
+        if self.source_enabled && !self.process_exit_configured {
+            self.configure_process_exit_tracking();
+        }
         &mut self.process_exit_event
     }
 
@@ -816,8 +819,8 @@ impl PerfSession {
         if self.process_exit_requested && !self.process_exit_configured {
             self.configure_process_exit_tracking();
         }
-        self.source_enabled = true;
         self.source.enable()?;
+        self.source_enabled = true;
         info!("PerfSession enabled");
         Ok(())
     }
@@ -2063,6 +2066,16 @@ mod tests {
         parse_test_record(&mut session, &test_exit_record(123, 123, 20));
         parse_test_record(&mut session, &test_exit_record(123, 789, 30));
         assert_eq!(&*exits.borrow(), &[(123, 20)]);
+    }
+
+    #[test]
+    fn process_exit_subscription_after_enable_configures_tracking() {
+        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
+        session.enable().unwrap();
+        assert!(!session.process_exit_configured);
+
+        observe_process_exits(&mut session);
+        assert!(session.process_exit_configured);
     }
 
     #[test]

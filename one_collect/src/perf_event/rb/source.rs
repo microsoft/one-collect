@@ -1237,16 +1237,30 @@ impl PerfDataSource for RingBufDataSource {
     fn add_process_exit_tracepoint(
         &mut self,
         event: &Event) -> IOResult<Vec<u64>> {
-        if self.event_builder.is_none() {
-            return Err(io_error("No tracepoint builder configured"));
+        let use_default = self.event_builder.is_none();
+        if use_default {
+            self.event_builder = Some(RingBufBuilder::for_tracepoint());
         }
 
         let before: HashSet<u64> = self.ring_bufs.keys().copied().collect();
-        self.add_event(event)?;
-        Ok(self.ring_bufs.keys()
+        let result = self.add_event(event);
+        if use_default {
+            self.event_builder = None;
+        }
+        result?;
+        let ids: Vec<u64> = self.ring_bufs.keys()
             .filter(|id| !before.contains(id))
             .copied()
-            .collect())
+            .collect();
+        if self.enabled {
+            for id in &ids {
+                if let Err(error) = self.ring_bufs[id].enable() {
+                    Self::remove_new_bufs(&mut self.ring_bufs, &before);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     fn find_pending_process_exit(
@@ -1610,6 +1624,16 @@ mod tests {
         let mut cpus: Vec<u32> = source.fd_cpus().collect();
         cpus.sort_unstable();
         assert_eq!(vec![0u32, 1u32, 2u32], cpus);
+    }
+
+    #[test]
+    fn private_process_exit_registration_uses_default_builder() {
+        let mut source = RingBufDataSource::new(
+            1, Some(Vec::new()), None, None, None, None, None, None, None, None);
+        let event = Event::new(1, "sched_process_exit".into());
+
+        assert!(source.add_process_exit_tracepoint(&event).unwrap().is_empty());
+        assert!(source.event_builder.is_none());
     }
 
     #[test]
