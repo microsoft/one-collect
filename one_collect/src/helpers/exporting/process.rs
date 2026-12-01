@@ -1512,8 +1512,51 @@ mod tests {
         }
 
         assert_eq!(
-            vec![("unload", 1), ("load", 3), ("unload", 3), ("load", 2)],
+            vec![("unload", 1), ("load", 2), ("load", 3), ("unload", 3)],
             steps);
+    }
+
+    #[test]
+    fn replay_equal_time_overlays_match_mapping_lookup() {
+        let mut proc = ExportProcess::new(1);
+        proc.add_mapping(new_mapping(5, 0, 999, 1));
+        proc.add_mapping_unload(ExportMappingUnload::new(10, 1, 0, 999));
+        proc.add_mapping(new_mapping(10, 20, 79, 3));
+        proc.add_mapping(new_mapping(10, 20, 79, 4));
+        proc.add_mapping(new_mapping(10, 0, 99, 8));
+        proc.add_mapping_unload(ExportMappingUnload::new(10, 4, 20, 79));
+        proc.add_sample(ExportProcessSample::new(10, MetricValue::Count(0), 0, 0, 0, 0, 0));
+        proc.sort_samples_by_time();
+        proc.sort_mappings_by_time();
+        proc.sort_mapping_unloads_by_time();
+
+        let expected = proc.find_mapping(30, Some(10)).unwrap().id();
+        assert_eq!(3, expected);
+        let mut replay = proc.to_replay();
+        let mut active = Vec::new();
+        let mut steps = Vec::new();
+        while !replay.done() {
+            if let Some(unload) = replay.mapping_unload_event() {
+                active.retain(|id| *id != unload.id());
+                if replay.time() == 10 {
+                    steps.push(("unload", unload.id()));
+                }
+            }
+            if let Some(mapping) = replay.mapping_event() {
+                if mapping.contains_ip(30) {
+                    active.push(mapping.id());
+                }
+                if replay.time() == 10 {
+                    steps.push(("load", mapping.id()));
+                }
+            }
+            if replay.sample_event().is_some() {
+                assert_eq!(Some(&expected), active.last());
+            }
+            replay.advance();
+        }
+        assert_eq!(vec![("unload", 1), ("load", 8), ("load", 3),
+            ("load", 4), ("unload", 4)], steps);
     }
 
     #[test]

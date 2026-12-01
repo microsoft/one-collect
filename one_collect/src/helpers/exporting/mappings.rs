@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::cell::OnceCell;
 
 use tracing::{info, trace};
@@ -332,7 +333,9 @@ impl ExportMappingLookup {
     }
 
     pub fn sort_mappings_by_time(&mut self) {
-        self.mappings_mut().sort_by(|a, b| a.time.cmp(&b.time));
+        self.mappings_mut().sort_by_key(|mapping| {
+            (mapping.time(), Reverse(mapping.end().saturating_sub(mapping.start())), mapping.id())
+        });
     }
 
     pub fn mappings(&self) -> &Vec<ExportMapping> { &self.mappings }
