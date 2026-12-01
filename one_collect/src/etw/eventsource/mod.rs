@@ -23,9 +23,11 @@
 //! process's events.  A process's binding moves only to a manifest whose
 //! chunk 0 was written later than the bound one's, so a disposed
 //! EventSource's final re-send can't replace its successor's manifest even
-//! if ETW delivers it last.  Manifests are interned by content, so identical
-//! manifests (the common case) share one [`ManifestId`] and one set of cached
-//! schemas.
+//! if ETW delivers it last.  When the binding moves to a different manifest,
+//! the process's events written before that emission aren't decoded with
+//! the new one, since its previous EventSource wrote them.  Manifests are
+//! interned by content, so identical manifests (the common case) share one
+//! [`ManifestId`] and one set of cached schemas.
 //!
 //! [`TdhDecoder`]: crate::etw::tdh::TdhDecoder
 
@@ -86,6 +88,10 @@ struct Binding {
     /// process.  A manifest emitted earlier never replaces the binding, even
     /// if it finishes assembling later.
     emitted_at: i64,
+    /// ETW timestamp from which `manifest` applies: the emission that
+    /// replaced a different manifest, or `i64::MIN` for the process's first
+    /// manifest.  Identical re-sends don't move it.
+    effective_at: i64,
 }
 
 #[derive(Default)]
@@ -153,11 +159,6 @@ impl InbandManifestStore {
                 self.stats.oversized_chunks += 1;
                 self.warn_once(provider, || warn!(pid, tid, "EventSource manifest exceeds the size limits"));
             }
-            ChunkOutcome::Rejected(reason) => {
-                // Duplicate / HeaderMismatch: the partial was abandoned and
-                // is already counted in `partials_dropped`.
-                self.warn_once(provider, || warn!(pid, tid, ?reason, "EventSource manifest assembly dropped"));
-            }
         }
     }
 
@@ -167,19 +168,26 @@ impl InbandManifestStore {
     }
 
     /// Returns the manifest the emitting process sent, if that manifest
-    /// defines `(id, version)`.  Events from other processes never use it.
+    /// defines `(id, version)`.  Events from other processes never use it,
+    /// and neither do events written at `timestamp`s before the process
+    /// switched to it from a different manifest (an EventSource replaced by
+    /// one with another layout): those were written with the old layout.
     pub(crate) fn resolve(
         &mut self,
         provider: Guid,
         pid: u32,
         id: u16,
         version: u8,
+        timestamp: i64,
     ) -> Option<ManifestId> {
         if self.by_process.is_empty() {
             return None;
         }
 
         let binding = self.by_process.get_mut(&(provider, pid))?;
+        if timestamp < binding.effective_at {
+            return None;
+        }
         self.tick += 1;
         binding.last_used = self.tick;
         let manifest = binding.manifest;
@@ -291,10 +299,16 @@ impl InbandManifestStore {
                 binding.manifest = id;
                 binding.last_used = tick;
                 binding.emitted_at = emitted_at;
+                binding.effective_at = emitted_at;
                 Some(old)
             }
             None => {
-                self.by_process.insert(key, Binding { manifest: id, last_used: tick, emitted_at });
+                self.by_process.insert(key, Binding {
+                    manifest: id,
+                    last_used: tick,
+                    emitted_at,
+                    effective_at: i64::MIN,
+                });
                 None
             }
         };
@@ -420,7 +434,7 @@ mod tests {
     }
 
     fn resolve_id(store: &mut InbandManifestStore, provider: Guid, pid: u32, id: u16, version: u8) -> Option<ManifestId> {
-        store.resolve(provider, pid, id, version)
+        store.resolve(provider, pid, id, version, i64::MAX)
     }
 
     /// A minimal manifest for `TEST_PROVIDER` where event 1 has `field` only.
@@ -614,6 +628,31 @@ mod tests {
         emit(&mut store, &variant_manifest("newer"), 40);
         let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
         assert_eq!(field_name(&store, id), "newer");
+    }
+
+    #[test]
+    fn events_written_before_a_replacement_manifest_do_not_use_it() {
+        let mut store = InbandManifestStore::default();
+        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
+            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
+        };
+        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
+
+        // The process's first manifest applies to all of its events.
+        emit(&mut store, &variant_manifest("old"), 10);
+        let old = resolve_at(&mut store, 5).expect("first manifest applies to earlier events");
+
+        // A replacement EventSource with another layout: events written
+        // before its manifest belong to the old instance.
+        emit(&mut store, &variant_manifest("new"), 20);
+        assert_eq!(resolve_at(&mut store, 15), None);
+        let new = resolve_at(&mut store, 25).unwrap();
+        assert_ne!(old, new);
+
+        // An identical re-send doesn't move the boundary.
+        emit(&mut store, &variant_manifest("new"), 30);
+        assert_eq!(resolve_at(&mut store, 25), Some(new));
+        assert_eq!(resolve_at(&mut store, 15), None);
     }
 
     #[test]

@@ -1316,7 +1316,8 @@ impl EventFormat {
             if field.size == 0 {
                 match field.location {
                     LocationType::StaticString |
-                    LocationType::StaticUTF16String => {
+                    LocationType::StaticUTF16String |
+                    LocationType::StaticLenPrefix32Array => {
                         /* Known skippable types */
                         skips.push(FieldSkip {
                             loc_type: field.location,
@@ -1337,15 +1338,6 @@ impl EventFormat {
                         skips.push(FieldSkip {
                             loc_type: field.location,
                             size: element_size,
-                            offset,
-                        });
-                    },
-
-                    LocationType::StaticLenPrefix32Array => {
-                        /* Byte array: the u32 prefix is the byte count */
-                        skips.push(FieldSkip {
-                            loc_type: field.location,
-                            size: Some(1),
                             offset,
                         });
                     },

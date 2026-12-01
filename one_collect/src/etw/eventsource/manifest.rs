@@ -347,7 +347,10 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
 
     let mut raw_events: Vec<RawEvent> = Vec::new();
     let mut templates: HashMap<String, Vec<TemplateItem>> = HashMap::new();
-    let mut current_template: Option<(String, Vec<TemplateItem>)> = None;
+    // The template being collected: its tid, its items, and its depth in
+    // `stack` (so only its direct children are fields, and only its own end
+    // tag finishes it).
+    let mut current_template: Option<(String, Vec<TemplateItem>, usize)> = None;
     let mut seen_root = false;
 
     loop {
@@ -357,14 +360,13 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
             Event::End(_) => {
-                match stack.pop() {
-                    Some(Elem::Provider) => in_matching_provider = false,
-                    Some(Elem::Template) => {
-                        if let Some((tid, items)) = current_template.take() {
-                            templates.entry(tid).or_insert(items);
-                        }
-                    }
-                    _ => {}
+                let depth = stack.len();
+                if stack.pop() == Some(Elem::Provider) {
+                    in_matching_provider = false;
+                }
+                if current_template.as_ref().is_some_and(|(_, _, d)| *d == depth) {
+                    let (tid, items, _) = current_template.take().expect("checked above");
+                    templates.entry(tid).or_insert(items);
                 }
                 continue;
             }
@@ -396,8 +398,12 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
         }
 
         let elem = classify(e.local_name().as_ref());
+        let depth = stack.len();
         let parent = stack.last().copied();
-        let grandparent = stack.len().checked_sub(2).map(|i| stack[i]);
+        let grandparent = depth.checked_sub(2).map(|i| stack[i]);
+        if !is_empty {
+            stack.push(elem);
+        }
 
         match elem {
             Elem::Provider => {
@@ -417,16 +423,12 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
                 let attrs = read_attrs(e, &reader)?;
                 // An event without a parseable value cannot be keyed; skip it.
                 let Some(value) = attrs.value.as_deref().and_then(parse_number::<u16>) else {
-                    continue_after(&mut stack, elem, is_empty);
                     continue;
                 };
                 let version = match attrs.version.as_deref() {
                     Some(v) => match parse_number::<u8>(v) {
                         Some(v) => v,
-                        None => {
-                            continue_after(&mut stack, elem, is_empty);
-                            continue;
-                        }
+                        None => continue,
                     },
                     None => 0,
                 };
@@ -441,46 +443,47 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
                 });
             }
 
-            Elem::Template if in_matching_provider && parent == Some(Elem::Templates) => {
+            Elem::Template if in_matching_provider
+                && current_template.is_none()
+                && parent == Some(Elem::Templates)
+                && grandparent == Some(Elem::Provider) => {
                 let attrs = read_attrs(e, &reader)?;
                 let tid = attrs.tid.unwrap_or_default();
                 if is_empty {
                     templates.entry(tid).or_default();
                 } else {
-                    current_template = Some((tid, Vec::new()));
+                    current_template = Some((tid, Vec::new(), depth + 1));
                 }
             }
 
-            Elem::Struct | Elem::Other if parent == Some(Elem::Template) => {
-                if let Some((_, items)) = current_template.as_mut() {
-                    let is_data = e.local_name().as_ref() == b"data";
-                    if is_data || elem == Elem::Struct {
-                        if items.len() >= MAX_FIELDS_PER_TEMPLATE {
-                            return Err(ManifestError::TooLarge("template field count"));
-                        }
-                        let attrs = read_attrs(e, &reader)?;
-                        let name = attrs.name.unwrap_or_default();
-                        items.push(if is_data {
-                            TemplateItem::Data {
-                                name,
-                                in_type: attrs.in_type.unwrap_or_default(),
-                                length: attrs.length,
-                                count: attrs.count,
-                                map: attrs.map.is_some(),
-                            }
-                        } else {
-                            TemplateItem::Struct { name }
-                        });
+            Elem::Struct | Elem::Other => {
+                let Some((_, items, template_depth)) = current_template.as_mut() else {
+                    continue;
+                };
+                let is_data = e.local_name().as_ref() == b"data";
+                if *template_depth == depth && (is_data || elem == Elem::Struct) {
+                    if items.len() >= MAX_FIELDS_PER_TEMPLATE {
+                        return Err(ManifestError::TooLarge("template field count"));
                     }
+                    let attrs = read_attrs(e, &reader)?;
+                    let name = attrs.name.unwrap_or_default();
+                    items.push(if is_data {
+                        TemplateItem::Data {
+                            name,
+                            in_type: attrs.in_type.unwrap_or_default(),
+                            length: attrs.length,
+                            count: attrs.count,
+                            map: attrs.map.is_some(),
+                        }
+                    } else {
+                        TemplateItem::Struct { name }
+                    });
                 }
             }
 
             _ => {}
         }
-
-        continue_after(&mut stack, elem, is_empty);
     }
-
     let Some(name) = provider_name else {
         return Err(ManifestError::NoMatchingProvider);
     };
@@ -519,13 +522,6 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
     }
 
     Ok(ProviderManifest { name, events })
-}
-
-/// Pushes `elem` onto the open-element stack unless it was self-closing.
-fn continue_after(stack: &mut Vec<Elem>, elem: Elem, is_empty: bool) {
-    if !is_empty {
-        stack.push(elem);
-    }
 }
 
 /// Builds a schema-stable [`EventFormat`] for an event definition, using the
@@ -725,6 +721,24 @@ mod tests {
         for bad in [format!("{root}<other/>"), format!("{root} trailing"), format!("junk {root}")] {
             assert!(matches!(parse(bad.as_bytes(), &guid), Err(ManifestError::Xml(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn templates_come_only_from_the_provider_template_section() {
+        // A template in another section can't claim the ID, and a nested
+        // <template> neither adds fields nor ends the real template early.
+        let xml = r#"<events><provider name="P" guid="{00000000-0000-0000-0000-000000000042}">
+<extra><templates><template tid="T"><data name="wrong" inType="win:UInt8"/></template></templates></extra>
+<events><event value="1" symbol="One" template="T"/></events>
+<templates><template tid="T">
+ <data name="a" inType="win:UInt32"/>
+ <template><data name="nested" inType="win:UInt8"/></template>
+ <data name="b" inType="win:UInt32"/>
+</template></templates>
+</provider></events>"#;
+
+        let m = parse(xml.as_bytes(), &Guid::from_u128(0x42)).unwrap();
+        assert_eq!(*m.events[&(1, 0)].fields, vec![data("a", "win:UInt32"), data("b", "win:UInt32")]);
     }
 
     #[test]

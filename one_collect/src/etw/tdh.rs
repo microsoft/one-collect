@@ -279,9 +279,9 @@ pub struct InbandManifestStats {
     /// Reassembled manifests rejected as malformed XML, non-UTF-8, over a
     /// limit, or not matching the emitting provider GUID.
     pub xml_errors: u64,
-    /// Chunks discarded because they were written before their stream's
-    /// chunk 0, so they belong to an earlier emission (whose chunk 0 was
-    /// lost or arrived before collection started).
+    /// Chunks discarded because they belong to an emission older than the
+    /// one their stream is assembling: written before its chunk 0, or held
+    /// by a partial that a newer emission replaced.
     pub stale_chunks: u64,
     /// Chunks rejected because their manifest would exceed the size or
     /// chunk-count limits.
@@ -289,9 +289,9 @@ pub struct InbandManifestStats {
     /// Complete manifests ignored because their process had already bound a
     /// manifest emitted later (ETW delivered the older emission last).
     pub stale_manifests: u64,
-    /// Partial manifests abandoned (restarted, duplicate or mismatched chunk,
-    /// too large, expired, or evicted).  Chunks still waiting for chunk 0
-    /// when their partial expires count here.
+    /// Partial manifests abandoned: replaced by a newer emission, rejected,
+    /// expired, or evicted.  Chunks still waiting for chunk 0 when their
+    /// partial expires count here.
     pub partials_dropped: u64,
     /// `(provider, process)` bindings evicted because the store was full.
     pub bindings_evicted: u64,
@@ -744,7 +744,8 @@ impl TdhDecoder {
                 // Only a manifest the emitting process sent itself is used:
                 // any process can write manifest chunks under any GUID.
                 let pid = record.EventHeader.ProcessId;
-                match self.inband.resolve(provider, pid, desc.Id, desc.Version) {
+                let timestamp = record.EventHeader.TimeStamp;
+                match self.inband.resolve(provider, pid, desc.Id, desc.Version, timestamp) {
                     Some(manifest) => SchemaSource::Inband(InbandEventKey {
                         manifest,
                         id: desc.Id,
@@ -2931,6 +2932,37 @@ mod tests {
         // Identical re-send keeps SchemaIds stable.
         feed_manifest(&mut decoder, TEST_PROVIDER, 10, TEST_MANIFEST.as_bytes(), 1);
         assert_eq!(decoder.decode(&r64).unwrap().schema_id, id_64);
+    }
+
+    #[test]
+    fn late_event_from_a_replaced_eventsource_keeps_its_own_layout_out() {
+        let manifest = |ty: &str| format!(r#"<events><provider name="P" guid="{{369e340b-d54c-5d95-1211-b7a318f16882}}">
+<events><event value="1" symbol="E" template="T"/></events>
+<templates><template tid="T"><data name="v" inType="{ty}"/></template></templates>
+</provider></events>"#);
+        let send = |decoder: &mut TdhDecoder, xml: String, at: i64| {
+            let payload = build_chunk(1, 0, xml.as_bytes());
+            let mut record = es_record(TEST_PROVIDER, 10, MANIFEST_DESC, &payload);
+            record.EventHeader.TimeStamp = at;
+            assert!(matches!(decoder.decode(&record), Err(TdhDecodeError::InbandManifest)));
+        };
+
+        let mut decoder = TdhDecoder::new();
+        send(&mut decoder, manifest("win:UInt32"), 10);
+        // The process replaces its EventSource with a different layout.
+        send(&mut decoder, manifest("win:UInt64"), 20);
+
+        let payload = 5u64.to_le_bytes();
+        let event_at = |at: i64| {
+            let mut record = es_record(TEST_PROVIDER, 10, (1, 0, 0, 0), &payload);
+            record.EventHeader.TimeStamp = at;
+            record
+        };
+
+        // Written by the old instance, delivered after the new manifest: it
+        // isn't decoded with the new layout.
+        assert!(matches!(decoder.decode(&event_at(15)), Err(TdhDecodeError::NotFound)));
+        assert_eq!(decoder.decode(&event_at(25)).unwrap().event_data.format().fields()[0].size, 8);
     }
 
     #[test]
