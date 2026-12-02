@@ -879,6 +879,7 @@ pub(crate) struct CpuRingBuf {
     sample_time_offset: u16,
     fd: Option<i32>,
     id: Option<u64>,
+    in_process: bool,
 }
 
 impl CpuRingBuf {
@@ -910,13 +911,21 @@ impl CpuRingBuf {
             sample_time_offset,
             fd: None,
             id: None,
+            in_process: false,
         }
+    }
+
+    pub(crate) fn for_in_process(attributes: Rc<perf_event_attr>) -> Self {
+        let mut ring_buf = Self::new(0, attributes);
+        ring_buf.in_process = true;
+        ring_buf
     }
 
     pub(crate) fn ancillary(&self) -> AncillaryData {
         AncillaryData {
             cpu: self.cpu,
             attributes: self.attributes.clone(),
+            in_process: self.in_process,
         }
     }
 

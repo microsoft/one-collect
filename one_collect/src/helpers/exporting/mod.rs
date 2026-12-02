@@ -1330,6 +1330,7 @@ pub enum ExportFilterAction {
     Drop,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct PendingKernelDynamicSymbol {
     time: u64,
@@ -1355,8 +1356,10 @@ pub struct ExportMachine {
     record_types: Vec<ExportRecordType>,
     map_index: usize,
     kernel_dynamic_symbols: KernelDynamicSymbols,
+    #[cfg(target_os = "linux")]
     /* Earlier cross-CPU records can arrive after a projection. */
     kernel_dynamic_events: Vec<PendingKernelDynamicSymbol>,
+    #[cfg(target_os = "linux")]
     kernel_dynamic_needs_replay: bool,
     drop_closures: Vec<Box<dyn FnMut()>>,
     start_date: Option<DateTime<Utc>>,
@@ -1447,7 +1450,9 @@ impl ExportMachine {
             record_types,
             map_index: 0,
             kernel_dynamic_symbols: KernelDynamicSymbols::new(),
+            #[cfg(target_os = "linux")]
             kernel_dynamic_events: Vec::new(),
+            #[cfg(target_os = "linux")]
             kernel_dynamic_needs_replay: false,
             drop_closures: Vec::new(),
             start_date: None,
@@ -1867,6 +1872,7 @@ impl ExportMachine {
     /// loaded when they were taken, even if it was unloaded before the
     /// trace was finalized. Records are reconciled in timestamp order when
     /// kernel mappings are added, along with records collected from perf.
+    #[cfg(target_os = "linux")]
     pub fn add_kernel_dynamic_symbol(
         &mut self,
         time: u64,
@@ -1878,12 +1884,14 @@ impl ExportMachine {
         self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name);
     }
 
-    /// Returns the reconciled symbols. New records and snapshots are
-    /// applied when kernel mappings are added.
+    /// Returns the reconciled symbols. On Linux, new records and snapshots
+    /// are applied when kernel mappings are added. On other platforms this
+    /// collection remains empty.
     pub fn kernel_dynamic_symbols(&self) -> &KernelDynamicSymbols {
         &self.kernel_dynamic_symbols
     }
 
+    #[cfg(target_os = "linux")]
     fn queue_kernel_dynamic_symbol(
         &mut self,
         time: u64,
@@ -1906,6 +1914,7 @@ impl ExportMachine {
         self.kernel_dynamic_needs_replay = true;
     }
 
+    #[cfg(target_os = "linux")]
     fn apply_pending_kernel_dynamic_symbols(&mut self) {
         if !self.kernel_dynamic_needs_replay {
             return;
@@ -1963,6 +1972,7 @@ impl ExportMachine {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn apply_kernel_dynamic_symbol(&mut self, event: PendingKernelDynamicSymbol) {
         if event.unregister {
             self.kernel_dynamic_symbols.unregister(
@@ -1978,6 +1988,7 @@ impl ExportMachine {
     /// programs). Unlike [`Self::add_kernel_dynamic_symbol`], this may be
     /// called at any point relative to records; snapshots are reconciled
     /// with records when kernel mappings are added.
+    #[cfg(target_os = "linux")]
     pub fn add_kernel_dynamic_snapshot(
         &mut self,
         time: u64,
@@ -1988,6 +1999,7 @@ impl ExportMachine {
         self.add_kernel_dynamic_snapshot_with_name_certainty(time, address, len, kind, name, true, true);
     }
 
+    #[cfg(target_os = "linux")]
     fn add_kernel_dynamic_snapshot_with_name_certainty(
         &mut self,
         time: u64,
@@ -2356,6 +2368,20 @@ pub trait ExportSessionHelp {
 mod tests {
     use super::*;
     use crate::event::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn kernel_lifecycle_recording_is_linux_only() {
+        trait LinuxOnly {
+            fn add_kernel_dynamic_symbol(&mut self) {}
+            fn add_kernel_dynamic_snapshot(&mut self) {}
+        }
+        impl LinuxOnly for ExportMachine {}
+
+        let mut machine = ExportMachine::new(ExportSettings::default());
+        machine.add_kernel_dynamic_symbol();
+        machine.add_kernel_dynamic_snapshot();
+    }
 
     #[cfg(target_os = "linux")]
     struct EmptyKernelSymbols;

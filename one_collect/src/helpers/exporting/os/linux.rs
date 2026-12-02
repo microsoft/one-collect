@@ -938,6 +938,7 @@ impl OSExportMachine {
          * into the exporter's trace-wide loss total.
          */
         let loss_machine = machine.clone();
+         let ancillary = session.ancillary_data();
         let event = session.lost_event();
         let lost_field = event.format().get_field_ref_unchecked("lost");
 
@@ -946,9 +947,12 @@ impl OSExportMachine {
                 lost_field,
                 data.event_data())?;
 
+            let mut in_process = false;
+            ancillary.read(|value| in_process = value.is_in_process());
             let mut machine = loss_machine.borrow_mut();
             machine.add_lost_events(lost);
-            machine.os.bpf_lifecycle_loss |= lost != 0 && machine.os.bpf_lifecycle_tracking;
+            machine.os.bpf_lifecycle_loss |=
+                lost != 0 && machine.os.bpf_lifecycle_tracking && !in_process;
 
             Ok(())
         });
@@ -1620,6 +1624,22 @@ impl ExportMachineOSHooks for ExportMachine {
         &mut self,
         kernel_symbols: &mut impl ExportSymbolReader) {
         self.apply_pending_kernel_dynamic_symbols();
+        if self.os.bpf_lifecycle_loss {
+            warn!("Incomplete BPF lifecycle records; \
+                dynamic lifetimes and final kernel symbols will not be attributed");
+            self.kernel_dynamic_symbols.discard_uncertain_lifetimes();
+        } else {
+            let strings = &self.strings;
+            self.kernel_dynamic_symbols.apply_snapshots_with(
+                |left, right| {
+                    match (strings.from_id(left), strings.from_id(right)) {
+                        (Ok(left), Ok(right)) => bpf_identity_tag(left).zip(bpf_identity_tag(right))
+                            .is_some_and(|(left, right)| left == right),
+                        _ => false,
+                    }
+                },
+                |name| matches!(strings.from_id(name), Ok("[bpf] ")));
+        }
         for process in self.procs.values_mut() {
             process.clear_kernel_mappings();
         }
@@ -1667,23 +1687,6 @@ impl ExportMachineOSHooks for ExportMachine {
 
         let mut all_addrs: Vec<u64> = all_addrs_set.into_iter().collect();
         all_addrs.sort();
-
-        if self.os.bpf_lifecycle_loss {
-            warn!("Incomplete BPF lifecycle records; \
-                dynamic lifetimes and final kernel symbols will not be attributed");
-            self.kernel_dynamic_symbols.discard_uncertain_lifetimes();
-        } else {
-            let strings = &self.strings;
-            self.kernel_dynamic_symbols.apply_snapshots_with(
-                |left, right| {
-                    match (strings.from_id(left), strings.from_id(right)) {
-                        (Ok(left), Ok(right)) => bpf_identity_tag(left).zip(bpf_identity_tag(right))
-                            .is_some_and(|(left, right)| left == right),
-                        _ => false,
-                    }
-                },
-                |name| matches!(strings.from_id(name), Ok("[bpf] ")));
-        }
 
         let dynamic = &self.kernel_dynamic_symbols;
         let dynamic_ranges = dynamic.range_index();
@@ -2736,6 +2739,7 @@ mod tests {
     use crate::helpers::exporting::graph::ExportGraph;
     use std::io::{Error, ErrorKind};
     use std::path::Path;
+    use std::rc::Rc;
     use std::os::linux::fs::MetadataExt;
 
     use crate::tracefs::TraceFS;
@@ -2760,6 +2764,7 @@ mod tests {
         index: usize,
         finish_on_empty: Option<Arc<AtomicBool>>,
         fail_disable: bool,
+        in_process: bool,
     }
 
     impl LostDataSource {
@@ -2770,6 +2775,7 @@ mod tests {
                 index: 0,
                 finish_on_empty: None,
                 fail_disable: false,
+                in_process: false,
             }
         }
     }
@@ -2822,7 +2828,13 @@ mod tests {
             self.index += 1;
 
             Some(PerfData {
-                ancillary: Default::default(),
+                ancillary: if self.in_process {
+                    use crate::perf_event::rb::{CpuRingBuf, RingBufBuilder};
+                    CpuRingBuf::for_in_process(Rc::new(RingBufBuilder::common_attributes()))
+                        .ancillary()
+                } else {
+                    Default::default()
+                },
                 raw_data: &self.records[index],
             })
         }
@@ -2891,6 +2903,34 @@ mod tests {
         session.parse_all().unwrap();
         assert_eq!(5, exporter.borrow().lost_events());
         assert!(!exporter.borrow().os.bpf_lifecycle_loss);
+    }
+
+    #[test]
+    fn metadata_ring_loss_does_not_invalidate_lifecycle_symbols() {
+        let mut source = LostDataSource::new(vec![lost_record(PERF_RECORD_LOST, &[0, 3])]);
+        source.in_process = true;
+        let mut session = PerfSession::new(Box::new(source));
+        let exporter = session.build_exporter(
+            ExportSettings::new(CallstackHelper::new()).without_process_fs()).unwrap();
+        session.parse_all().unwrap();
+
+        let mut machine = exporter.borrow_mut();
+        assert_eq!(3, machine.lost_events());
+        assert!(!machine.os.bpf_lifecycle_loss);
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] a");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+    }
+
+    #[test]
+    fn unknown_loss_origin_remains_conservative_even_with_zero_id() {
+        let source = LostDataSource::new(vec![lost_record(PERF_RECORD_LOST, &[0, 3])]);
+        let mut session = PerfSession::new(Box::new(source));
+        let exporter = session.build_exporter(ExportSettings::new(CallstackHelper::new())).unwrap();
+        session.parse_all().unwrap();
+        assert_eq!(3, exporter.borrow().lost_events());
+        assert!(exporter.borrow().os.bpf_lifecycle_loss);
     }
 
     #[test]
@@ -2997,6 +3037,21 @@ mod tests {
         assert!(machine.kernel_dynamic_symbols().find(BPF_X, 2 * SEC).is_some());
         assert!(machine.kernel_dynamic_symbols().find(BPF_X + 128, 4 * SEC).is_none());
         assert!(machine.kernel_dynamic_symbols().find(BPF_X + 256, 3 * SEC).is_some());
+    }
+
+    #[test]
+    fn finalization_reconciles_snapshots_without_kernel_samples() {
+        for lost in [false, true] {
+            let mut machine = kernel_test_machine();
+            machine.os.bpf_lifecycle_loss = lost;
+            snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
+                time: 2 * SEC, start: BPF_X, len: 64, name: "before".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            }], u64::MAX, true);
+            assert!(machine.kernel_dynamic_symbols().find(BPF_X, 2 * SEC).is_none());
+            machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![]));
+            assert_eq!(!lost, machine.kernel_dynamic_symbols().find(BPF_X, 2 * SEC).is_some());
+        }
     }
 
     #[test]

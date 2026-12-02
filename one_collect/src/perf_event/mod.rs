@@ -57,6 +57,7 @@ static EMPTY: &[u8] = &[];
 pub struct AncillaryData {
     cpu: u32,
     attributes: Rc<perf_event_attr>,
+    in_process: bool,
 }
 
 impl AncillaryData {
@@ -83,6 +84,10 @@ impl AncillaryData {
     pub fn non_sampled_id_offsets(&self) -> Option<SampleIdOffsets> {
         self.attributes.non_sampled_id_offsets()
     }
+
+    pub(crate) fn is_in_process(&self) -> bool {
+        self.in_process
+    }
 }
 
 impl Clone for AncillaryData {
@@ -90,6 +95,7 @@ impl Clone for AncillaryData {
         Self {
             cpu: self.cpu,
             attributes: self.attributes.clone(),
+            in_process: self.in_process,
         }
     }
 }
@@ -1714,6 +1720,7 @@ mod tests {
                 ancillary: AncillaryData {
                     cpu: self.cpu,
                     attributes: self.attr.clone(),
+                    in_process: false,
                 },
                 raw_data: &self.data[start .. end],
             })

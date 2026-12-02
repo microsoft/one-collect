@@ -676,6 +676,8 @@ pub struct ExportProcess {
     mappings: ExportMappingLookup,
     mapping_unloads: Vec<ExportMappingUnload>,
     mapping_unloads_by_id: HashMap<usize, Vec<ExportMappingUnload>>,
+    #[cfg(target_os = "linux")]
+    kernel_projection_owner: std::sync::Arc<()>,
     anon_maps: bool,
     create_time_qpc: Option<u64>,
     exit_time_qpc: Option<u64>,
@@ -712,6 +714,8 @@ impl ExportProcess {
             mappings: ExportMappingLookup::default(),
             mapping_unloads: Vec::new(),
             mapping_unloads_by_id: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            kernel_projection_owner: std::sync::Arc::new(()),
             anon_maps: false,
             create_time_qpc: None,
             exit_time_qpc: None,
@@ -790,7 +794,7 @@ impl ExportProcess {
         #[cfg(target_os = "linux")]
         let mapping = {
             let mut mapping = mapping;
-            mapping.projected_kernel = false;
+            mapping.projected_kernel = None;
             mapping
         };
         self.insert_mapping(mapping);
@@ -806,17 +810,20 @@ impl ExportProcess {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn add_kernel_mapping(&mut self, mut mapping: ExportMapping) {
-        mapping.projected_kernel = true;
+        mapping.projected_kernel = Some(self.kernel_projection_owner.clone());
         self.insert_mapping(mapping);
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn clear_kernel_mappings(&mut self) {
-        if !self.mappings.mappings().iter().any(|mapping| mapping.projected_kernel) &&
+        let owner = &self.kernel_projection_owner;
+        let is_owned = |mapping: &ExportMapping| mapping.projected_kernel.as_ref()
+            .is_some_and(|projection| std::sync::Arc::ptr_eq(projection, owner));
+        if !self.mappings.mappings().iter().any(&is_owned) &&
             !self.mapping_unloads.iter().any(|unload| unload.projected_kernel) {
             return;
         }
-        self.mappings.mappings_mut().retain(|mapping| !mapping.projected_kernel);
+        self.mappings.mappings_mut().retain(|mapping| !is_owned(mapping));
         self.mapping_unloads.retain(|unload| !unload.projected_kernel);
         self.mapping_unloads_by_id.clear();
         for unload in &self.mapping_unloads {
@@ -1211,6 +1218,13 @@ impl ExportProcess {
 
         fork.comm_id = self.comm_id;
         fork.mappings = self.mappings.clone();
+        #[cfg(target_os = "linux")]
+        for (inherited, original) in fork.mappings.mappings_mut().iter_mut().zip(self.mappings.mappings()) {
+            if original.projected_kernel.as_ref().is_some_and(|projection|
+                std::sync::Arc::ptr_eq(projection, &self.kernel_projection_owner)) {
+                inherited.projected_kernel = Some(fork.kernel_projection_owner.clone());
+            }
+        }
         fork.mapping_unloads = self.mapping_unloads.clone();
         fork.mapping_unloads_by_id = self.mapping_unloads_by_id.clone();
         fork.os = self.os.clone();
@@ -1466,6 +1480,46 @@ mod tests {
         assert_eq!(1, dest.find_mapping(50, Some(19)).unwrap().id());
         assert!(dest.find_mapping(50, Some(20)).is_none());
         assert!(dest.find_mapping(150, Some(10)).is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mutable_mapping_clones_are_caller_owned_even_after_fork() {
+        let mut source = ExportProcess::new(1);
+        source.add_kernel_mapping(new_mapping(0, 0, 99, 1));
+        source.add_kernel_mapping_unload(ExportMappingUnload::new(20, 1, 0, 99));
+        let copied = source.mappings_mut()[0].clone();
+        source.mappings_mut().push(copied.clone());
+
+        let mut dest = ExportProcess::new(2);
+        dest.mappings_mut().push(copied);
+        let mut fork = source.fork(3);
+
+        for process in [&mut source, &mut dest, &mut fork] {
+            process.clear_kernel_mappings();
+            assert_eq!(1, process.mappings().len());
+            assert!(process.mapping_unloads().is_empty());
+            assert_eq!(1, process.find_mapping(50, Some(20)).unwrap().id());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn moved_kernel_mapping_is_not_owned_by_the_destination() {
+        let mut source = ExportProcess::new(1);
+        source.add_kernel_mapping(new_mapping(0, 0, 99, 1));
+        let moved = source.mappings_mut().remove(0);
+
+        let mut dest = ExportProcess::new(1);
+        dest.mappings_mut().push(moved);
+        dest.add_kernel_mapping(new_mapping(0, 100, 199, 2));
+        let mut fork = dest.fork(3);
+
+        for process in [&mut dest, &mut fork] {
+            process.clear_kernel_mappings();
+            assert_eq!(1, process.mappings().len());
+            assert_eq!(Some(1), process.find_mapping(50, Some(10)).map(|mapping| mapping.id()));
+        }
     }
 
     #[test]

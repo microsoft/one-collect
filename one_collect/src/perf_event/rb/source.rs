@@ -818,7 +818,7 @@ impl RingBufDataSource {
         // Reserve before leaders as well as optional KSYMBOL descriptors, so
         // later setup cannot consume the slots needed by capture_environment.
         if reserve_environment {
-            self.environment_fds = Self::reserve_environment_fds(|| File::open("/dev/null"))?;
+            self.environment_fds = Self::reserve_environment_fds(|| File::open("/proc"))?;
         }
 
         let kernel_builder = self.kernel_builder
@@ -1025,7 +1025,7 @@ impl RingBufDataSource {
          * look up the attributes for in-process records (which use
          * identifier 0). */
         let common_attrs = Rc::new(RingBufBuilder::common_attributes());
-        self.ring_bufs.insert(0, CpuRingBuf::new(0, common_attrs));
+        self.ring_bufs.insert(0, CpuRingBuf::for_in_process(common_attrs));
 
         info!(
             "RingBufDataSource built successfully: ring_buf_count={}, reader_count={}",

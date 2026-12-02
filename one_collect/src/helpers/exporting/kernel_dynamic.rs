@@ -607,6 +607,20 @@ impl KernelDynamicSymbols {
                     load_time = load_time.max(unload);
                 }
 
+                let unnamed_at_unregister = snapshot.kind == KernelDynamicSymbolKind::Bpf &&
+                    symbol.kind == snapshot.kind &&
+                    symbol.start == snapshot.start &&
+                    symbol.len == snapshot.len &&
+                    unknown_bpf_name(symbol.name_id);
+                // A same-timestamp snapshot may precede the unregister. An
+                // unidentified unregister can describe the snapshot as well.
+                if (matches_snapshot(symbol) || unnamed_at_unregister) &&
+                    symbol.observed_unload_time == Some(snapshot.time) {
+                    if let Some(end) = snapshot.time.checked_add(1) {
+                        unload_time = Some(unload_time.map_or(end, |unload| end.min(unload)));
+                    }
+                }
+
                 if matches_snapshot(symbol) {
                     if symbol.load_observed && symbol.load_time > snapshot.time {
                         load_time = load_time.max(snapshot.time);
@@ -1197,5 +1211,72 @@ mod tests {
         assert_eq!(Some(2), names(&symbols, X, 24));
         assert_eq!(Some(1), names(&symbols, X, 25));
         assert_eq!(Some(1), names(&symbols, X, 40));
+    }
+
+    #[test]
+    fn matching_snapshot_at_unregister_time_does_not_reopen_generation() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for observed_register in [false, true] {
+            let mut symbols = KernelDynamicSymbols::new();
+            if observed_register {
+                symbols.register(10, X, 64, bpf, 1);
+            }
+            symbols.unregister(20, X, 64, bpf, 1);
+            symbols.add_snapshot(20, X, 64, bpf, 1);
+            symbols.apply_snapshots();
+
+            assert_eq!(Some(1), names(&symbols, X, 19));
+            assert_eq!(Some(1), names(&symbols, X, 20));
+            assert_eq!(None, names(&symbols, X, 21));
+            assert!(!symbols.range_index().open_contains(X));
+        }
+    }
+
+    #[test]
+    fn snapshot_at_unregister_time_preserves_new_observed_generation() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.register(20, X, 64, bpf, 1);
+        symbols.add_snapshot(20, X, 64, bpf, 1);
+        symbols.apply_snapshots();
+
+        assert_eq!(Some(1), names(&symbols, X, 19));
+        assert_eq!(Some(1), names(&symbols, X, 20));
+        assert_eq!(Some(1), names(&symbols, X, 21));
+        assert!(symbols.range_index().open_contains(X));
+    }
+
+    #[test]
+    fn synthesized_snapshot_matching_tag_at_unregister_time_is_bounded() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.add_snapshot_with_name_certainty(20, X, 64, bpf, 2, false, true);
+        symbols.apply_snapshots_with(|_, _| true, |_| false);
+
+        assert_eq!(Some(1), names(&symbols, X, 19));
+        assert_eq!(Some(2), names(&symbols, X, 20));
+        assert_eq!(None, names(&symbols, X, 21));
+    }
+
+    #[test]
+    fn snapshot_at_unnamed_unregister_time_is_bounded() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for observed_register in [false, true] {
+            let mut symbols = KernelDynamicSymbols::new();
+            if observed_register {
+                symbols.register(10, X, 64, bpf, 1);
+            }
+            symbols.unregister(20, X, 64, bpf, 1);
+            symbols.add_snapshot(20, X, 64, bpf, 2);
+            symbols.apply_snapshots_with(|_, _| false, |name| name == 1);
+
+            assert_eq!(Some(1), names(&symbols, X, 19));
+            assert_eq!(Some(2), names(&symbols, X, 20));
+            assert_eq!(None, names(&symbols, X, 21));
+        }
     }
 }
