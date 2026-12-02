@@ -27,10 +27,6 @@ without per-language support. The unwinding implementation lives in the internal
 `ruwind` module; the types it surfaces in the public API are re-exported from
 the `one_collect::unwind` module.
 
-On Linux, exported process exit times and unwinding cleanup use the thread-group
-leader's exit. If the leader exits while other threads continue running, the
-reported process lifetime ends early and unwinding state is removed early.
-
 ## Pre-release software
 
 This project is currently in pre-release mode. It is expected that there may be
