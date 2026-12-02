@@ -751,6 +751,14 @@ impl ExportProcess {
         &self,
         ip: u64,
         time: Option<u64>) -> Option<&ExportMapping> {
+        let index = self.find_mapping_index(ip, time)?;
+        self.mappings.mappings().get(index)
+    }
+
+    fn find_mapping_index(
+        &self,
+        ip: u64,
+        time: Option<u64>) -> Option<usize> {
         let time = time.unwrap_or(u64::MAX);
         let is_live = |mapping: &ExportMapping| {
             !self.mapping_unloads_by_id.get(&mapping.id()).is_some_and(|unloads| {
@@ -761,7 +769,7 @@ impl ExportProcess {
                 })
             })
         };
-        let index = if self.mapping_unloads.is_empty() {
+        if self.mapping_unloads.is_empty() {
             self.mappings.find_index_where(ip, Some(time), is_live)
         } else {
             self.mappings.find_index_where_timed(ip, time, |mapping| {
@@ -773,14 +781,22 @@ impl ExportProcess {
                         .min()
                 })
             }, is_live)
-        }?;
-
-        self.mappings.mappings().get(index)
+        }
     }
 
     pub fn add_mapping(
         &mut self,
         mapping: ExportMapping) {
+        #[cfg(target_os = "linux")]
+        let mapping = {
+            let mut mapping = mapping;
+            mapping.projected_kernel = false;
+            mapping
+        };
+        self.insert_mapping(mapping);
+    }
+
+    fn insert_mapping(&mut self, mapping: ExportMapping) {
         if mapping.anon() {
             self.anon_maps = true;
         }
@@ -791,7 +807,7 @@ impl ExportProcess {
     #[cfg(target_os = "linux")]
     pub(crate) fn add_kernel_mapping(&mut self, mut mapping: ExportMapping) {
         mapping.projected_kernel = true;
-        self.add_mapping(mapping);
+        self.insert_mapping(mapping);
     }
 
     #[cfg(target_os = "linux")]
@@ -811,12 +827,18 @@ impl ExportProcess {
     #[cfg(target_os = "linux")]
     pub(crate) fn add_kernel_mapping_unload(&mut self, mut unload: ExportMappingUnload) {
         unload.projected_kernel = true;
-        self.add_mapping_unload(unload);
+        self.insert_mapping_unload(unload);
     }
 
     pub fn add_mapping_unload(
         &mut self,
         unload: ExportMappingUnload) {
+        #[cfg(target_os = "linux")]
+        let unload = ExportMappingUnload { projected_kernel: false, ..unload };
+        self.insert_mapping_unload(unload);
+    }
+
+    fn insert_mapping_unload(&mut self, unload: ExportMappingUnload) {
         self.mappings.invalidate_timed_lookup();
         self.mapping_unloads_by_id.entry(unload.id()).or_default().push(unload);
         self.mapping_unloads.push(unload);
@@ -883,7 +905,7 @@ impl ExportProcess {
             let symbol = dyn_symbol.symbol();
 
             /* Link mappings */
-            match self.mappings.find_index(
+            match self.find_mapping_index(
                 symbol.start(),
                 Some(time)) {
                 Some(index) => {
@@ -1423,6 +1445,27 @@ mod tests {
 
         assert_eq!(2, proc.find_mapping(50, Some(19)).unwrap().id());
         assert_eq!(1, proc.find_mapping(50, Some(20)).unwrap().id());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn copied_kernel_mapping_and_unload_become_caller_owned() {
+        let mut source = ExportProcess::new(1);
+        source.add_kernel_mapping(new_mapping(0, 0, 99, 1));
+        source.add_kernel_mapping_unload(ExportMappingUnload::new(20, 1, 0, 99));
+        let copied = source.mapping_unloads()[0];
+
+        let mut dest = ExportProcess::new(2);
+        dest.add_mapping(source.mappings()[0].clone());
+        dest.add_mapping_unload(copied);
+        dest.add_kernel_mapping(new_mapping(0, 100, 199, 2));
+        dest.add_kernel_mapping_unload(ExportMappingUnload::new(20, 2, 100, 199));
+        dest.clear_kernel_mappings();
+
+        assert_eq!(1, dest.mapping_unloads().len());
+        assert_eq!(1, dest.find_mapping(50, Some(19)).unwrap().id());
+        assert!(dest.find_mapping(50, Some(20)).is_none());
+        assert!(dest.find_mapping(150, Some(10)).is_none());
     }
 
     #[test]
@@ -2008,5 +2051,23 @@ mod tests {
         assert_eq!(12287, found.end());
 
         assert_eq!(2, found.symbols().len());
+    }
+
+    #[test]
+    fn dynamic_symbol_after_unload_gets_a_live_mapping() {
+        let mut proc = ExportProcess::new(1);
+        proc.add_mapping(new_mapping(0, 0, 4095, 1));
+        proc.add_mapping_unload(ExportMappingUnload::new(20, 1, 0, 4095));
+        proc.add_dynamic_symbol(time_symbol(30, 42, 100, 120));
+
+        let mut index = 2;
+        proc.add_dynamic_symbol_mappings(&mut index);
+
+        let old = proc.find_mapping(100, Some(19)).unwrap();
+        assert_eq!(1, old.id());
+        assert!(old.symbols().is_empty());
+        let current = proc.find_mapping(100, Some(30)).unwrap();
+        assert_eq!(2, current.id());
+        assert_eq!(42, current.symbols()[0].name_id());
     }
 }

@@ -154,6 +154,7 @@ pub struct KernelDynamicSymbols {
     symbols: Vec<KernelDynamicSymbol>,
     open: HashMap<u64, usize>,
     snapshots: Vec<SnapshotSymbol>,
+    snapshot_history: Vec<SnapshotSymbol>,
     /* Preserve point observations if an inferred lifetime is later discarded. */
     snapshot_observations: Vec<(usize, u64)>,
     uncertain_ranges: HashSet<(u64, u64)>,
@@ -168,7 +169,7 @@ pub(crate) struct KernelDynamicRangeIndex {
 }
 
 impl KernelDynamicRangeIndex {
-    fn make_ranges(extents: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64, u64)> {
+    pub(crate) fn make_ranges(extents: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64, u64)> {
         let mut ranges: Vec<_> = extents.map(|(start, end)| (start, end, 0)).collect();
         ranges.sort_unstable_by_key(|range| range.0);
         let mut max_end = 0;
@@ -179,7 +180,7 @@ impl KernelDynamicRangeIndex {
         ranges
     }
 
-    fn contains(ranges: &[(u64, u64, u64)], address: u64) -> bool {
+    pub(crate) fn contains(ranges: &[(u64, u64, u64)], address: u64) -> bool {
         let end = ranges.partition_point(|range| range.0 <= address);
         end != 0 && ranges[end - 1].2 >= address
     }
@@ -248,10 +249,20 @@ impl KernelDynamicSymbols {
     pub(crate) fn discard_uncertain_lifetimes(&mut self) {
         self.symbols.clear();
         self.snapshots.clear();
+        self.snapshot_history.clear();
         self.snapshot_observations.clear();
         self.open.clear();
         self.uncertain_ranges.clear();
         self.range_index.take();
+    }
+
+    pub(crate) fn reset_for_replay(&mut self) {
+        self.symbols.clear();
+        self.open.clear();
+        self.snapshots.clone_from(&self.snapshot_history);
+        self.snapshot_observations.clear();
+        self.range_index.take();
+        self.stats = KernelDynamicSymbolStats::default();
     }
 
     pub(crate) fn stats_mut(&mut self) -> &mut KernelDynamicSymbolStats { &mut self.stats }
@@ -464,16 +475,17 @@ impl KernelDynamicSymbols {
             return;
         }
 
-        self.snapshots.push(
-            SnapshotSymbol {
-                time,
-                start: address,
-                len,
-                kind,
-                name_id,
-                name_is_exact,
-                tag_is_known,
-            });
+        let snapshot = SnapshotSymbol {
+            time,
+            start: address,
+            len,
+            kind,
+            name_id,
+            name_is_exact,
+            tag_is_known,
+        };
+        self.snapshots.push(snapshot.clone());
+        self.snapshot_history.push(snapshot);
     }
 
     /// Reconciles snapshot symbols with the recorded generations. Must be
@@ -596,6 +608,9 @@ impl KernelDynamicSymbols {
                 }
 
                 if matches_snapshot(symbol) {
+                    if symbol.load_observed && symbol.load_time > snapshot.time {
+                        load_time = load_time.max(snapshot.time);
+                    }
                     if let Some(unload) = symbol.observed_unload_time.filter(|unload| *unload > snapshot.time) {
                         load_time = load_time.max(snapshot.time);
                         unload_time = Some(unload_time.map_or(unload, |end| end.min(unload)));
@@ -886,6 +901,25 @@ mod tests {
         assert_eq!(Some(1), names(&symbols, X + 63, 10 * SEC));
         assert!(symbols.open_contains(X + 63));
         assert_eq!(1, symbols.stats().snapshot_symbols);
+    }
+
+    #[test]
+    fn snapshot_matching_later_registration_does_not_backdate_across_unload() {
+        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        symbols.register(1, X, 64, bpf, 1);
+        symbols.unregister(5, X, 64, bpf, 1);
+        symbols.register(30, X, 64, bpf, 2);
+        symbols.add_snapshot(25, X, 64, bpf, 2);
+        symbols.apply_snapshots();
+
+        assert_eq!(Some(1), names(&symbols, X, 4));
+        assert_eq!(None, names(&symbols, X, 5));
+        assert_eq!(None, names(&symbols, X, 24));
+        assert_eq!(Some(2), names(&symbols, X, 25));
+        assert_eq!(Some(2), names(&symbols, X, 29));
+        assert_eq!(Some(2), names(&symbols, X, 30));
+        assert_eq!(Some(2), names(&symbols, X, 40));
     }
 
     #[test]

@@ -828,6 +828,7 @@ pub(crate) struct OSExportMachine {
     va_offsets: HashMap<ExportDevNode, u64>,
     path_buf: Writable<PathBuf>,
     bpf_lifecycle_unavailable: bool,
+    bpf_lifecycle_tracking: bool,
     bpf_lifecycle_loss: bool,
 }
 
@@ -839,6 +840,7 @@ impl OSExportMachine {
             va_offsets: HashMap::new(),
             path_buf: Writable::new(PathBuf::new()),
             bpf_lifecycle_unavailable: false,
+            bpf_lifecycle_tracking: true,
             bpf_lifecycle_loss: false,
         }
     }
@@ -946,7 +948,7 @@ impl OSExportMachine {
 
             let mut machine = loss_machine.borrow_mut();
             machine.add_lost_events(lost);
-            machine.os.bpf_lifecycle_loss |= lost != 0;
+            machine.os.bpf_lifecycle_loss |= lost != 0 && machine.os.bpf_lifecycle_tracking;
 
             Ok(())
         });
@@ -962,6 +964,12 @@ impl OSExportMachine {
 
             loss_machine.borrow().add_lost_events(lost);
 
+            Ok(())
+        });
+
+        let loss_machine = machine.clone();
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            loss_machine.borrow_mut().os.bpf_lifecycle_loss = true;
             Ok(())
         });
 
@@ -2588,6 +2596,21 @@ fn snapshot_bpf_programs(
 }
 
 #[cfg(target_os = "linux")]
+fn drain_until_capture_finished(
+    session: &mut PerfSession,
+    finished: impl Fn() -> bool) -> Result<(), std::array::TryFromSliceError> {
+    let mut result = Ok(());
+    while !finished() {
+        if let Err(err) = session.parse_until(&finished) {
+            if result.is_ok() {
+                result = Err(err);
+            }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
 impl UniversalExporterOSHooks for UniversalExporter {
     fn os_parse_until(
         mut self,
@@ -2631,17 +2654,21 @@ impl UniversalExporterOSHooks for UniversalExporter {
             std::thread::scope(|scope| -> anyhow::Result<()> {
                 let cancellation = BpfSnapshotCancellation(Arc::new(AtomicBool::new(false)));
                 let system_wide_ksymbols = session.has_system_wide_ksymbols();
-                exporter.borrow_mut().os.bpf_lifecycle_unavailable =
-                    ksymbol_records_supported() && !system_wide_ksymbols;
+                {
+                    let mut machine = exporter.borrow_mut();
+                    machine.os.bpf_lifecycle_unavailable =
+                        ksymbol_records_supported() && !system_wide_ksymbols;
+                    machine.os.bpf_lifecycle_tracking = system_wide_ksymbols;
+                }
                 /* Capture environment while perf rings are being consumed. */
-                let env_handle = session.spawn_capture_environment();
+                let capture_environment = session.capture_environment_job();
                 if !system_wide_ksymbols && ksymbol_records_supported() {
                     warn!("Skipping BPF snapshot because system-wide kernel symbol \
                         lifecycle collection was unavailable");
                 }
                 let cancelled = Arc::clone(&cancellation.0);
                 let snapshot = scope.spawn(move || -> anyhow::Result<Option<Vec<LoadedBpfFunction>>> {
-                    env_handle.join().map_err(|_| anyhow::anyhow!("Environment capture thread panicked"))?;
+                    capture_environment();
                     if system_wide_ksymbols {
                         Ok(loaded_bpf_functions(&cancelled))
                     } else {
@@ -2658,16 +2685,14 @@ impl UniversalExporterOSHooks for UniversalExporter {
                     exporter.borrow_mut().mark_end();
                 }
 
-                while !snapshot.is_finished() {
-                    if let Err(err) = session.parse_all() {
-                        if result.is_ok() {
-                            result = Err(err);
-                        }
+                if let Err(err) = drain_until_capture_finished(&mut session, || snapshot.is_finished()) {
+                    if result.is_ok() {
+                        result = Err(err);
                     }
                 }
 
                 let snapshot_result = snapshot.join().map_err(|_| {
-                    anyhow::anyhow!("BPF snapshot thread panicked")
+                    anyhow::anyhow!("Environment or BPF snapshot thread panicked")
                 });
                 result?;
                 disable_result?;
@@ -2685,7 +2710,6 @@ impl UniversalExporterOSHooks for UniversalExporter {
                     }
                 }
                 session.parse_all()?;
-                exporter.borrow_mut().os.bpf_lifecycle_loss |= session.has_malformed_ksymbol_records();
                 Ok(())
             })?;
 
@@ -2725,6 +2749,7 @@ mod tests {
         Header,
         PERF_RECORD_LOST,
         PERF_RECORD_LOST_SAMPLES,
+        PERF_RECORD_KSYMBOL,
     };
     use crate::helpers::callstack::CallstackHelper;
 
@@ -2733,6 +2758,8 @@ mod tests {
     struct LostDataSource {
         records: Vec<Vec<u8>>,
         index: usize,
+        finish_on_empty: Option<Arc<AtomicBool>>,
+        fail_disable: bool,
     }
 
     impl LostDataSource {
@@ -2741,6 +2768,8 @@ mod tests {
             Self {
                 records,
                 index: 0,
+                finish_on_empty: None,
+                fail_disable: false,
             }
         }
     }
@@ -2751,7 +2780,11 @@ mod tests {
         }
 
         fn disable(&mut self) -> std::io::Result<()> {
-            Ok(())
+            if self.fail_disable {
+                Err(Error::new(ErrorKind::Other, "disable failed"))
+            } else {
+                Ok(())
+            }
         }
 
         fn target_pids(&self) -> Option<&[i32]> {
@@ -2779,6 +2812,9 @@ mod tests {
             &mut self,
             _timeout: std::time::Duration) -> Option<PerfData<'_>> {
             if self.index == self.records.len() {
+                if let Some(finished) = &self.finish_on_empty {
+                    finished.store(true, Ordering::Relaxed);
+                }
                 return None;
             }
 
@@ -2795,8 +2831,21 @@ mod tests {
         }
 
         fn more(&self) -> bool {
-            self.index < self.records.len()
+            self.fail_disable || self.index < self.records.len()
         }
+    }
+
+    #[test]
+    fn failed_disable_still_finishes_worker_drain() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut source = LostDataSource::new(vec![]);
+        source.finish_on_empty = Some(Arc::clone(&finished));
+        source.fail_disable = true;
+        let mut session = PerfSession::new(Box::new(source));
+        session.enable().unwrap();
+        assert!(session.disable().is_err());
+        drain_until_capture_finished(&mut session, || finished.load(Ordering::Relaxed)).unwrap();
+        assert!(finished.load(Ordering::Relaxed));
     }
 
     fn lost_record(
@@ -2842,6 +2891,43 @@ mod tests {
         session.parse_all().unwrap();
         assert_eq!(5, exporter.borrow().lost_events());
         assert!(!exporter.borrow().os.bpf_lifecycle_loss);
+    }
+
+    #[test]
+    fn ring_loss_without_lifecycle_subscription_preserves_native_symbols() {
+        let source = LostDataSource::new(vec![lost_record(PERF_RECORD_LOST, &[1, 3])]);
+        let mut session = PerfSession::new(Box::new(source));
+        let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+        let exporter = session.build_exporter(settings).unwrap();
+        exporter.borrow_mut().os.bpf_lifecycle_tracking = false;
+        session.parse_all().unwrap();
+        assert_eq!(3, exporter.borrow().lost_events());
+        assert!(!exporter.borrow().os.bpf_lifecycle_loss);
+
+        let mut machine = exporter.borrow_mut();
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "native")]));
+        assert_eq!(Some("native".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+    }
+
+    #[test]
+    fn direct_perf_exporter_drops_lifetimes_after_malformed_ksymbol() {
+        let mut malformed = Vec::new();
+        Header::write(PERF_RECORD_KSYMBOL, 0, &[0; 4], &mut malformed);
+        let mut session = PerfSession::new(Box::new(LostDataSource::new(vec![malformed])));
+        let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+        let exporter = session.build_exporter(settings).unwrap();
+        {
+            let mut machine = exporter.borrow_mut();
+            add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+            add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X]);
+        }
+
+        session.parse_all().unwrap();
+        let mut machine = exporter.borrow_mut();
+        assert!(machine.os.bpf_lifecycle_loss);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "[bpf] old")]));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC));
     }
 
     struct KallsymsMock {

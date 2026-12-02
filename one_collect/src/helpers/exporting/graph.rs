@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use tracing::{debug, info, enabled, Level};
@@ -8,6 +9,7 @@ use tracing::{debug, info, enabled, Level};
 use crate::intern::InternedStrings;
 use crate::helpers::exporting::{*};
 
+use super::kernel_dynamic::KernelDynamicRangeIndex;
 use super::process::MetricValue;
 
 #[derive(Default, Hash, Eq, PartialEq)]
@@ -315,6 +317,7 @@ impl ExportGraph {
         
         let mut callstack_id_to_node: HashMap<usize, usize> = HashMap::new();
         let dynamic_ranges = exporter.kernel_dynamic_symbols().range_index();
+        let unload_ranges = OnceCell::new();
 
         let default_converter = DefaultExportGraphMetricValueConverter::default();
         let converter = match value_converter {
@@ -347,9 +350,13 @@ impl ExportGraph {
 
                     let time_scoped = self.frames.iter().any(|ip| {
                         dynamic_ranges.any_contains(*ip) ||
-                            process.mapping_unloads().iter().any(|unload| {
-                                unload.start() <= *ip && *ip <= unload.end()
-                            })
+                            KernelDynamicRangeIndex::contains(
+                                unload_ranges.get_or_init(|| {
+                                    KernelDynamicRangeIndex::make_ranges(
+                                        process.mapping_unloads().iter()
+                                            .map(|unload| (unload.start(), unload.end())))
+                                }),
+                                *ip)
                     });
                     let mut id = 0;
 

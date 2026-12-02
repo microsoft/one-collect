@@ -1355,7 +1355,9 @@ pub struct ExportMachine {
     record_types: Vec<ExportRecordType>,
     map_index: usize,
     kernel_dynamic_symbols: KernelDynamicSymbols,
-    pending_kernel_dynamic_symbols: Vec<PendingKernelDynamicSymbol>,
+    /* Earlier cross-CPU records can arrive after a projection. */
+    kernel_dynamic_events: Vec<PendingKernelDynamicSymbol>,
+    kernel_dynamic_needs_replay: bool,
     drop_closures: Vec<Box<dyn FnMut()>>,
     start_date: Option<DateTime<Utc>>,
     start_qpc: Option<u64>,
@@ -1445,7 +1447,8 @@ impl ExportMachine {
             record_types,
             map_index: 0,
             kernel_dynamic_symbols: KernelDynamicSymbols::new(),
-            pending_kernel_dynamic_symbols: Vec::new(),
+            kernel_dynamic_events: Vec::new(),
+            kernel_dynamic_needs_replay: false,
             drop_closures: Vec::new(),
             start_date: None,
             start_qpc: None,
@@ -1875,8 +1878,8 @@ impl ExportMachine {
         self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name);
     }
 
-    /// Returns the reconciled symbols. Pending records are applied when
-    /// kernel mappings are added.
+    /// Returns the reconciled symbols. New records and snapshots are
+    /// applied when kernel mappings are added.
     pub fn kernel_dynamic_symbols(&self) -> &KernelDynamicSymbols {
         &self.kernel_dynamic_symbols
     }
@@ -1897,13 +1900,19 @@ impl ExportMachine {
             len
         };
         let name_id = self.strings.to_id(name);
-        self.pending_kernel_dynamic_symbols.push(PendingKernelDynamicSymbol {
+        self.kernel_dynamic_events.push(PendingKernelDynamicSymbol {
             time, address, len, kind, unregister, name_id,
         });
+        self.kernel_dynamic_needs_replay = true;
     }
 
     fn apply_pending_kernel_dynamic_symbols(&mut self) {
-        let mut pending = std::mem::take(&mut self.pending_kernel_dynamic_symbols);
+        if !self.kernel_dynamic_needs_replay {
+            return;
+        }
+        self.kernel_dynamic_needs_replay = false;
+        self.kernel_dynamic_symbols.reset_for_replay();
+        let mut pending = self.kernel_dynamic_events.clone();
         pending.sort_by_key(|event| event.time);
         let mut first = 0;
         while first < pending.len() {
@@ -1921,22 +1930,34 @@ impl ExportMachine {
                 .filter(|event| !event.unregister).map(key).collect();
             let mut closed_prior = HashSet::new();
             let mut early = Vec::new();
-            let mut late = Vec::new();
+            let mut late = HashMap::<_, Vec<PendingKernelDynamicSymbol>>::new();
             for event in group.iter().filter(|event| event.unregister) {
                 let identity = key(event);
                 let closes_prior = self.kernel_dynamic_symbols.has_open_identity(
                     event.address, event.len, event.kind, event.name_id) &&
                     closed_prior.insert(identity);
                 if !closes_prior && registrations.contains(&identity) {
-                    late.push(*event);
+                    late.entry(identity).or_default().push(*event);
                 } else {
                     early.push(*event);
                 }
             }
-            for event in early.into_iter()
-                .chain(group.iter().filter(|event| !event.unregister).copied())
-                .chain(late) {
+            for event in early {
                 self.apply_kernel_dynamic_symbol(event);
+            }
+            let mut applied = HashSet::new();
+            for event in group.iter().filter(|event| !event.unregister) {
+                let identity = key(event);
+                if applied.insert(identity) {
+                    self.apply_kernel_dynamic_symbol(*event);
+                    if let Some(unregisters) = late.remove(&identity) {
+                        for unregister in unregisters {
+                            self.apply_kernel_dynamic_symbol(unregister);
+                        }
+                    }
+                } else {
+                    self.kernel_dynamic_symbols.stats_mut().duplicates += 1;
+                }
             }
             first = end;
         }
@@ -1980,6 +2001,7 @@ impl ExportMachine {
 
         self.kernel_dynamic_symbols.add_snapshot_with_name_certainty(
             time, address, len, kind, name_id, name_is_exact, tag_is_known);
+        self.kernel_dynamic_needs_replay = true;
     }
 
     pub fn capture_file_symbol_metadata(&mut self) {
@@ -2334,6 +2356,100 @@ pub trait ExportSessionHelp {
 mod tests {
     use super::*;
     use crate::event::*;
+
+    #[cfg(target_os = "linux")]
+    struct EmptyKernelSymbols;
+
+    #[cfg(target_os = "linux")]
+    impl ExportSymbolReader for EmptyKernelSymbols {
+        fn reset(&mut self) {}
+        fn next(&mut self) -> bool { false }
+        fn start(&self) -> u64 { unreachable!() }
+        fn end(&self) -> u64 { unreachable!() }
+        fn name(&self) -> &str { unreachable!() }
+        fn demangle(&mut self) -> Option<String> { None }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dynamic_test_machine() -> ExportMachine {
+        ExportMachine::new(ExportSettings::new(CallstackHelper::new()).without_process_fs())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dynamic_name(machine: &ExportMachine, address: u64, time: u64) -> Option<&str> {
+        let symbol = machine.kernel_dynamic_symbols().find(address, time)?;
+        machine.strings().from_id(symbol.name_id()).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn equal_time_temporary_generation_does_not_retire_replacement() {
+        const X: u64 = 0xffffffffc0001000;
+        for events in [
+            [(false, "B"), (true, "B"), (false, "C")],
+            [(true, "B"), (false, "B"), (false, "C")],
+        ] {
+            let mut machine = dynamic_test_machine();
+            machine.add_kernel_dynamic_symbol(1, X, 64, KernelDynamicSymbolKind::Bpf, false, "A");
+            machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, true, "A");
+            for (unregister, name) in events {
+                machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, unregister, name);
+            }
+            // The same registration may be reported by multiple perf events.
+            machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, false, "B");
+            machine.apply_pending_kernel_dynamic_symbols();
+            assert_eq!(Some("A"), dynamic_name(&machine, X, 9));
+            assert_eq!(Some("C"), dynamic_name(&machine, X, 10));
+            assert_eq!(Some("C"), dynamic_name(&machine, X, 11));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn projection_reconciles_earlier_lifecycle_records_and_snapshots() {
+        const X: u64 = 0xffffffffc0001000;
+        let mut machine = dynamic_test_machine();
+        let kind = machine.sample_kind("cpu");
+        for time in [4, 8, 12, 16, 22] {
+            machine.add_sample(time, MetricValue::Count(1), 10, 10, 0, kind, &[X]).unwrap();
+        }
+        machine.add_sample(12, MetricValue::Count(1), 10, 10, 0, kind, &[X + 128]).unwrap();
+        machine.add_kernel_dynamic_snapshot(12, X, 64, KernelDynamicSymbolKind::Bpf, "B");
+        machine.add_kernel_dynamic_snapshot(12, X + 128, 64, KernelDynamicSymbolKind::Bpf, "snapshot only");
+        machine.add_kernel_dynamic_symbol(15, X, 64, KernelDynamicSymbolKind::Bpf, true, "B");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+
+        machine.add_kernel_dynamic_symbol(2, X, 64, KernelDynamicSymbolKind::Bpf, false, "A");
+        machine.add_kernel_dynamic_symbol(5, X, 64, KernelDynamicSymbolKind::Bpf, true, "A");
+        machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, false, "B");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        assert_eq!(Some("snapshot only"), dynamic_name(&machine, X + 128, 12));
+        for (time, expected) in [(4, Some("A")), (8, None), (12, Some("B")), (16, None), (22, None)] {
+            assert_eq!(expected, dynamic_name(&machine, X, time), "time {time}");
+            let actual = machine.find_process(10).unwrap().find_mapping(X, Some(time))
+                .and_then(|mapping| mapping.symbols().first())
+                .and_then(|symbol| machine.strings().from_id(symbol.name_id()).ok());
+            assert_eq!(expected, actual, "projected time {time}");
+        }
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        assert_eq!(None, dynamic_name(&machine, X, 22));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn older_snapshot_after_projection_reconciles_with_newer_snapshot() {
+        const X: u64 = 0xffffffffc0001000;
+        let mut machine = dynamic_test_machine();
+        let kind = machine.sample_kind("cpu");
+        machine.add_sample(25, MetricValue::Count(1), 10, 10, 0, kind, &[X]).unwrap();
+        machine.add_kernel_dynamic_snapshot(30, X, 64, KernelDynamicSymbolKind::Bpf, "B");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        machine.add_kernel_dynamic_snapshot(20, X, 64, KernelDynamicSymbolKind::Bpf, "A");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        assert_eq!(Some("A"), dynamic_name(&machine, X, 20));
+        assert_eq!(None, dynamic_name(&machine, X, 25));
+        assert_eq!(Some("B"), dynamic_name(&machine, X, 30));
+    }
 
     #[test]
     fn aggregates_lost_events() {
