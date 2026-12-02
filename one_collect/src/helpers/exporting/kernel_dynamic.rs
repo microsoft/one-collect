@@ -511,12 +511,45 @@ impl KernelDynamicSymbols {
 
         for snapshot in snapshots {
             let end_exclusive = snapshot.start + snapshot.len;
+            // An unmatched unregister can identify a preloaded program only
+            // when no other lifecycle or snapshot evidence could describe a
+            // different occupant during its inferred lifetime.
+            let unnamed_inferred_generations: Vec<_> = self.symbols.iter()
+                .filter(|candidate| {
+                    if candidate.load_observed || candidate.kind != KernelDynamicSymbolKind::Bpf ||
+                        candidate.start != snapshot.start || candidate.len != snapshot.len ||
+                        !candidate.is_live_at(snapshot.time) || !unknown_bpf_name(candidate.name_id) {
+                        return false;
+                    }
+                    let Some(end) = candidate.observed_unload_time.filter(|end| *end > snapshot.time) else {
+                        return false;
+                    };
+                    let lifecycle_conflict = self.symbols.iter().any(|other| {
+                        !std::ptr::eq(*candidate, other) &&
+                            other.overlaps(candidate.start, candidate.end_exclusive()) &&
+                            ((other.load_time < end &&
+                              other.unload_time.map_or(true, |unload| unload > candidate.load_time)) ||
+                             (!other.load_observed &&
+                              other.observed_unload_time.is_some_and(|unload| unload > candidate.load_time) &&
+                              other.observed_load_bound.map_or(true, |bound| bound < end)))
+                    });
+                    let snapshot_conflict = self.snapshot_history.iter().any(|other| {
+                        other.start < candidate.end_exclusive() &&
+                            candidate.start < other.start + other.len &&
+                            other.time >= candidate.load_time && other.time <= end &&
+                            (other.start != snapshot.start || other.len != snapshot.len ||
+                             other.kind != snapshot.kind || other.name_id != snapshot.name_id)
+                    });
+                    !lifecycle_conflict && !snapshot_conflict
+                })
+                .cloned()
+                .collect();
             let unnamed_observed_generation = |symbol: &KernelDynamicSymbol| {
                 symbol.kind == KernelDynamicSymbolKind::Bpf &&
-                    symbol.load_observed &&
                     symbol.load_time <= snapshot.time &&
                     symbol.observed_unload_time.is_some_and(|unload| snapshot.time < unload) &&
-                    unknown_bpf_name(symbol.name_id)
+                    unknown_bpf_name(symbol.name_id) &&
+                    (symbol.load_observed || unnamed_inferred_generations.contains(symbol))
             };
             let matches_snapshot = |symbol: &KernelDynamicSymbol| {
                 symbol.start == snapshot.start &&
@@ -525,6 +558,7 @@ impl KernelDynamicSymbols {
                     (symbol.name_id == snapshot.name_id ||
                      unnamed_observed_generation(symbol) ||
                      (!snapshot.name_is_exact && snapshot.kind == KernelDynamicSymbolKind::Bpf &&
+                      !unknown_bpf_name(symbol.name_id) &&
                       (!snapshot.tag_is_known || same_bpf_tag(symbol.name_id, snapshot.name_id))))
             };
             /*
@@ -1277,6 +1311,67 @@ mod tests {
             assert_eq!(Some(1), names(&symbols, X, 19));
             assert_eq!(Some(2), names(&symbols, X, 20));
             assert_eq!(None, names(&symbols, X, 21));
+        }
+    }
+
+    #[test]
+    fn snapshot_identifies_preloaded_unnamed_generation_until_unregister() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for prior in [false, true] {
+            let mut symbols = KernelDynamicSymbols::new();
+            if prior {
+                symbols.register(5, X, 64, bpf, 3);
+                symbols.unregister(10, X, 64, bpf, 3);
+            }
+            symbols.unregister(40, X, 64, bpf, 1);
+            symbols.add_snapshot_with_name_certainty(20, X, 64, bpf, 2, false, true);
+            symbols.apply_snapshots_with(|_, _| false, |name| name == 1);
+
+            assert_eq!(Some(if prior { 3 } else { 2 }), names(&symbols, X, 9));
+            for time in [10, 20, 39] {
+                assert_eq!(Some(2), names(&symbols, X + 63, time));
+            }
+            assert_eq!(None, names(&symbols, X, 40));
+            assert_eq!(0, symbols.stats().snapshot_symbols);
+        }
+    }
+
+    #[test]
+    fn unnamed_unregister_does_not_merge_conflicting_snapshot_evidence() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for separate_passes in [false, true] {
+            let mut symbols = KernelDynamicSymbols::new();
+            symbols.unregister(40, X, 64, bpf, 1);
+            symbols.add_snapshot(20, X, 64, bpf, 2);
+            if separate_passes {
+                symbols.apply_snapshots_with(|_, _| false, |name| name == 1);
+            }
+            symbols.add_snapshot(25, X, 64, bpf, 3);
+            symbols.apply_snapshots_with(|_, _| false, |name| name == 1);
+
+            assert_eq!(Some(2), names(&symbols, X, 20));
+            assert_eq!(None, names(&symbols, X, 21));
+            assert_eq!(Some(3), names(&symbols, X, 25));
+            assert_eq!(None, names(&symbols, X, 26));
+            assert_eq!(None, names(&symbols, X, 40));
+        }
+    }
+
+    #[test]
+    fn unnamed_unregister_does_not_merge_overlapping_lifecycle_evidence() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for exact in [false, true] {
+            let mut symbols = KernelDynamicSymbols::new();
+            symbols.register(10, X, 64, bpf, 3);
+            symbols.unregister(40, X + 16, 32, bpf, 1);
+            symbols.add_snapshot_with_name_certainty(20, X + 16, 32, bpf, 2, exact, false);
+            symbols.apply_snapshots_with(|_, _| false, |name| name == 1);
+
+            assert_eq!(Some(3), names(&symbols, X + 16, 19));
+            assert_eq!(Some(2), names(&symbols, X + 16, 20));
+            assert_eq!(None, names(&symbols, X + 16, 21));
+            assert_eq!(None, names(&symbols, X + 16, 39));
+            assert_eq!(None, names(&symbols, X + 16, 40));
         }
     }
 }

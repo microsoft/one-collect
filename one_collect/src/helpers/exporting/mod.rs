@@ -1872,6 +1872,8 @@ impl ExportMachine {
     /// loaded when they were taken, even if it was unloaded before the
     /// trace was finalized. Records are reconciled in timestamp order when
     /// kernel mappings are added, along with records collected from perf.
+    /// The caller-provided extent is treated as exact, including for BPF
+    /// trampolines.
     #[cfg(target_os = "linux")]
     pub fn add_kernel_dynamic_symbol(
         &mut self,
@@ -1900,6 +1902,22 @@ impl ExportMachine {
         kind: KernelDynamicSymbolKind,
         unregister: bool,
         name: &str) {
+        let name_id = self.strings.to_id(name);
+        self.kernel_dynamic_events.push(PendingKernelDynamicSymbol {
+            time, address, len, kind, unregister, name_id,
+        });
+        self.kernel_dynamic_needs_replay = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn queue_perf_kernel_dynamic_symbol(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        unregister: bool,
+        name: &str) {
         let len = if name.starts_with("[bpf] bpf_trampoline_") && len != 0 &&
             address.checked_add(len).is_some() {
             self.kernel_dynamic_symbols.mask_uncertain_range(address, len);
@@ -1907,11 +1925,7 @@ impl ExportMachine {
         } else {
             len
         };
-        let name_id = self.strings.to_id(name);
-        self.kernel_dynamic_events.push(PendingKernelDynamicSymbol {
-            time, address, len, kind, unregister, name_id,
-        });
-        self.kernel_dynamic_needs_replay = true;
+        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name);
     }
 
     #[cfg(target_os = "linux")]
@@ -2428,6 +2442,47 @@ mod tests {
             assert_eq!(Some("C"), dynamic_name(&machine, X, 10));
             assert_eq!(Some("C"), dynamic_name(&machine, X, 11));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manual_trampoline_extent_is_exact_and_shares_ordered_replay_with_perf() {
+        const X: u64 = 0xffffffffc0001000;
+        const NAME: &str = "[bpf] bpf_trampoline_manual";
+        let mut machine = dynamic_test_machine();
+        let sample_kind = machine.sample_kind("cpu");
+        for time in [5, 15, 25] {
+            machine.add_sample(time, MetricValue::Count(1), 10, 10, 0, sample_kind, &[X + 63]).unwrap();
+        }
+        // Insert both sources out of order, including after an initial projection.
+        machine.add_kernel_dynamic_symbol(20, X, 64, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        machine.queue_perf_kernel_dynamic_symbol(30, X + 128, 64, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+        machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.queue_perf_kernel_dynamic_symbol(1, X + 128, 64, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+
+        assert_eq!(None, dynamic_name(&machine, X + 63, 5));
+        assert_eq!(Some(NAME), dynamic_name(&machine, X + 63, 15));
+        assert_eq!(None, dynamic_name(&machine, X + 64, 15));
+        assert_eq!(None, dynamic_name(&machine, X + 63, 25));
+        let mapping = machine.find_process(10).unwrap().find_mapping(X + 63, Some(15)).unwrap();
+        assert_eq!(NAME, machine.strings().from_id(mapping.symbols()[0].name_id()).unwrap());
+        assert_eq!(Some(NAME), dynamic_name(&machine, X + 128, 15));
+        assert_eq!(None, dynamic_name(&machine, X + 129, 15));
+        assert!(!machine.kernel_dynamic_symbols.range_index().any_contains(X + 64));
+        assert!(machine.kernel_dynamic_symbols.range_index().any_contains(X + 191));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_trampoline_invalid_extent_does_not_mask_or_truncate() {
+        let mut machine = dynamic_test_machine();
+        machine.queue_perf_kernel_dynamic_symbol(
+            1, u64::MAX - 1, 4, KernelDynamicSymbolKind::OutOfLine, false, "[bpf] bpf_trampoline_x");
+        machine.apply_pending_kernel_dynamic_symbols();
+        assert_eq!(1, machine.kernel_dynamic_symbols().stats().invalid);
+        assert!(!machine.kernel_dynamic_symbols.has_uncertain_ranges());
     }
 
     #[cfg(target_os = "linux")]

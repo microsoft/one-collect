@@ -11,6 +11,11 @@ use super::*;
 type BoxedBuilderHook = Box<dyn FnOnce(&mut RingBufSessionBuilder)>;
 type BoxedSessionHook = Box<dyn FnOnce(&mut PerfSession)>;
 
+enum RecordRoute<'a> {
+    Timed(u64, &'a CpuRingBuf),
+    MalformedKsymbol(u16),
+}
+
 struct RingBufSessionHook {
     builder_hook: Option<BoxedBuilderHook>,
     session_hook: Option<BoxedSessionHook>,
@@ -545,6 +550,7 @@ pub struct RingBufDataSource {
     hard_page_faults_builder: Option<RingBufBuilder<PageFaults>>,
     next_time: Option<u64>,
     oldest_cpu: Option<usize>,
+    reselect_buffer: bool,
     cpu_to_reader_index: Vec<Option<usize>>,
     in_process_ring_buf: Option<InProcessRingBuf>,
 }
@@ -582,6 +588,7 @@ impl RingBufDataSource {
             hard_page_faults_builder,
             next_time: None,
             oldest_cpu: None,
+            reselect_buffer: false,
             cpu_to_reader_index: Vec::new(),
             enabled: false,
             recording_started: false,
@@ -1096,85 +1103,117 @@ impl RingBufDataSource {
     }
 
     fn read_time<'a>(
-        reader: &'a CpuRingReader,
-        cursor: &'a mut CpuRingCursor,
-        ring_bufs: &'a HashMap<u64, CpuRingBuf>) -> Option<(u64, &'a CpuRingBuf)> {
-        let mut start = 0;
+        reader: &CpuRingReader,
+        cursor: &mut CpuRingCursor,
+        ring_bufs: &'a HashMap<u64, CpuRingBuf>) -> Option<RecordRoute<'a>> {
         let slice = reader.data_slice();
 
-        /* No more data means no time */
-        if !cursor.more() {
-            return None;
+        while cursor.more() {
+            let remaining = cursor.remaining();
+            if remaining < abi::Header::data_offset() as u64 {
+                // The record type cannot be determined from an incomplete
+                // header, so conservatively report possible lifecycle loss.
+                warn!("read_time: incomplete record header, discarding remaining bytes");
+                return Some(RecordRoute::MalformedKsymbol(remaining as u16));
+            }
+            let mut start = 0;
+            match reader.peek_header(cursor, slice, &mut start) {
+                Ok(header) => {
+                    if u64::from(header.size) > remaining {
+                        warn!(
+                            "read_time: record size={} exceeds remaining bytes={}, discarding",
+                            header.size, remaining
+                        );
+                        // The boundary is unknowable; discard only the bytes
+                        // published in this read cycle, never future writes.
+                        let skip = remaining as u16;
+                        return Some(RecordRoute::MalformedKsymbol(skip));
+                    }
+                    /* A valid record must be large enough to hold the header plus
+                     * the trailing id (and time, for non-sample records). If the
+                     * size is smaller we cannot safely decode time/id. */
+                    let min_size = abi::Header::data_offset() + 16;
+                    if (header.size as usize) < min_size {
+                        warn!(
+                            "read_time: invalid header size={}, skipping record",
+                            header.size
+                        );
+                        let skip = std::cmp::max(
+                            header.size as usize,
+                            abi::Header::data_offset(),
+                        ) as u16;
+                        if header.entry_type == abi::PERF_RECORD_KSYMBOL {
+                            return Some(RecordRoute::MalformedKsymbol(skip));
+                        }
+                        cursor.advance(skip);
+                        continue;
+                    }
+
+                    let id_offset: u16;
+                    let mut time_offset: Option<u16> = None;
+
+                    if header.entry_type == abi::PERF_RECORD_SAMPLE {
+                        /* Sample records have a static id offset only */
+                        id_offset = abi::Header::data_offset() as u16;
+                    } else {
+                        /* Non-Sample records have both static offsets */
+                        time_offset = Some(header.size - 16);
+                        id_offset = header.size - 8;
+                    }
+
+                    /* All cases require to fetch the id */
+                    let id = reader.peek_u64(
+                        cursor,
+                        id_offset as u64);
+
+                    /* Fetch the buffer; if we don't know this id, skip just this
+                     * record so we make forward progress without silently
+                     * consuming any subsequent records on this CPU. */
+                    let Some(buf) = ring_bufs.get(&id) else {
+                        warn!(
+                            "read_time: no ring buffer found for id={}, skipping record",
+                            id
+                        );
+                        if header.entry_type == abi::PERF_RECORD_KSYMBOL {
+                            return Some(RecordRoute::MalformedKsymbol(header.size));
+                        }
+                        cursor.advance(header.size);
+                        continue;
+                    };
+
+                    /* Time offset is not set, must be a sample */
+                    if time_offset.is_none() {
+                        /* Fetch per-buffer time offset */
+                        time_offset = Some(buf.sample_time_offset());
+                    }
+
+                    /* Peek time */
+                    let time = reader.peek_u64(
+                        cursor,
+                        time_offset.unwrap() as u64);
+
+                    /* Give back time and sample format to use */
+                    return Some(RecordRoute::Timed(time, buf));
+                },
+                Err(_) => return None,
+            }
         }
 
-        match reader.peek_header(
-            cursor,
-            slice,
-            &mut start) {
-            Ok(header) => {
-                /* A valid record must be large enough to hold the header plus
-                 * the trailing id (and time, for non-sample records). If the
-                 * size is smaller we cannot safely decode time/id; advance by
-                 * at least the header size so the ring drains and return None
-                 * so the caller can retry on the next pass. */
-                let min_size = abi::Header::data_offset() + 16;
-                if (header.size as usize) < min_size {
-                    warn!(
-                        "read_time: invalid header size={}, skipping record",
-                        header.size
-                    );
-                    let skip = std::cmp::max(
-                        header.size as usize,
-                        abi::Header::data_offset(),
-                    ) as u16;
-                    cursor.advance(skip);
-                    return None;
-                }
+        None
+    }
 
-                let id_offset: u16;
-                let mut time_offset: Option<u16> = None;
-
-                if header.entry_type == abi::PERF_RECORD_SAMPLE {
-                    /* Sample records have a static id offset only */
-                    id_offset = abi::Header::data_offset() as u16;
-                } else {
-                    /* Non-Sample records have both static offsets */
-                    time_offset = Some(header.size - 16);
-                    id_offset = header.size - 8;
-                }
-
-                /* All cases require to fetch the id */
-                let id = reader.peek_u64(
-                    cursor,
-                    id_offset as u64);
-
-                /* Fetch the buffer; if we don't know this id, skip just this
-                 * record so we make forward progress without silently
-                 * consuming any subsequent records on this CPU. */
-                let Some(buf) = ring_bufs.get(&id) else {
-                    warn!(
-                        "read_time: no ring buffer found for id={}, skipping record",
-                        id
-                    );
-                    cursor.advance(header.size);
-                    return None;
-                };
-
-                /* Time offset is not set, must be a sample */
-                if time_offset.is_none() {
-                    /* Fetch per-buffer time offset */
-                    time_offset = Some(buf.sample_time_offset());
-                }
-
-                /* Peek time */
-                let time = reader.peek_u64(
-                    cursor,
-                    time_offset.unwrap() as u64);
-
-                /* Give back time and sample format to use */
-                Some((time, buf))
-            },
-            Err(_) => None,
+    fn malformed_ksymbol<'a>(
+        cursor: &mut CpuRingCursor,
+        temp: &'a mut Vec<u8>,
+        skip: u16) -> PerfData<'a> {
+        cursor.advance(skip);
+        temp.clear();
+        // The routing error leaves no trustworthy format or timestamp. Pass a
+        // minimal invalid KSYMBOL to the session's existing loss callback.
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &[], temp);
+        PerfData {
+            ancillary: AncillaryData::default(),
+            raw_data: temp,
         }
     }
 
@@ -1188,34 +1227,46 @@ impl RingBufDataSource {
             let reader = &mut self.readers[i];
             let cursor = &mut self.cursors[i];
 
-            if let Some((time, _rb)) = Self::read_time(
-                reader,
-                cursor,
-                &self.ring_bufs) {
-                match oldest_time {
-                    Some(prev_time) => {
-                        if time < prev_time {
-                            next_time = oldest_time;
-                            oldest_time = Some(time);
-                            oldest_cpu = Some(i);
-                        } else {
-                            match next_time {
-                                Some(current_next_time) => {
-                                    if time < current_next_time {
+            let start = cursor.start();
+            let route = Self::read_time(reader, cursor, &self.ring_bufs);
+            if cursor.start() != start {
+                reader.end_reading(cursor);
+            }
+            match route {
+                Some(RecordRoute::MalformedKsymbol(_)) => {
+                    // Its timestamp is unknown, so report loss before any
+                    // further records and reselect after consuming it.
+                    oldest_cpu = Some(i);
+                    next_time = None;
+                    break;
+                },
+                Some(RecordRoute::Timed(time, _rb)) => {
+                    match oldest_time {
+                        Some(prev_time) => {
+                            if time < prev_time {
+                                next_time = oldest_time;
+                                oldest_time = Some(time);
+                                oldest_cpu = Some(i);
+                            } else {
+                                match next_time {
+                                    Some(current_next_time) => {
+                                        if time < current_next_time {
+                                            next_time = Some(time);
+                                        }
+                                    },
+                                    None => {
                                         next_time = Some(time);
                                     }
-                                },
-                                None => {
-                                    next_time = Some(time);
                                 }
                             }
+                        },
+                        None => {
+                            oldest_time = Some(time);
+                            oldest_cpu = Some(i);
                         }
-                    },
-                    None => {
-                        oldest_time = Some(time);
-                        oldest_cpu = Some(i);
-                    },
-                }
+                    }
+                },
+                None => {},
             }
         }
 
@@ -1424,6 +1475,7 @@ impl PerfDataSource for RingBufDataSource {
             reader.begin_reading(cursor);
         }
 
+        self.reselect_buffer = false;
         self.find_current_buffer();
 
         trace!(
@@ -1435,6 +1487,9 @@ impl PerfDataSource for RingBufDataSource {
     fn read(
         &mut self,
         timeout: Duration) -> Option<PerfData<'_>> {
+        if self.reselect_buffer {
+            return None;
+        }
         /* Bail if we couldn't find a current buffer */
         if self.oldest_cpu.is_none() {
             trace!("read: no data available, sleeping for {:?}", timeout);
@@ -1453,7 +1508,7 @@ impl PerfDataSource for RingBufDataSource {
             cursor,
             &self.ring_bufs) {
             /* We have some data/time left in this buffer */
-            Some((time, rb)) => {
+            Some(RecordRoute::Timed(time, rb)) => {
                 if let Some(next_time) = self.next_time {
                     /* If older than next oldest, stop */
                     if time > next_time {
@@ -1467,6 +1522,10 @@ impl PerfDataSource for RingBufDataSource {
 
                 /* Under limit, save off ancillary details */
                 ancillary = rb.ancillary();
+            },
+            Some(RecordRoute::MalformedKsymbol(skip)) => {
+                self.reselect_buffer = true;
+                return Some(Self::malformed_ksymbol(cursor, &mut self.temp, skip));
             },
             /* No data left, stop */
             None => {
@@ -1498,11 +1557,8 @@ impl PerfDataSource for RingBufDataSource {
 
     fn end_reading(&mut self) {
         if let Some(oldest_cpu) = self.oldest_cpu {
-            trace!("end_reading: completing read for cpu={}", oldest_cpu);
-
             let reader = &mut self.readers[oldest_cpu];
-            let cursor = &mut self.cursors[oldest_cpu];
-
+            let cursor = &self.cursors[oldest_cpu];
             reader.end_reading(cursor);
         }
     }
@@ -1553,7 +1609,10 @@ impl PerfDataSource for RingBufDataSource {
             reader,
             cursor,
             &self.ring_bufs) {
-            Some((_time, rb)) => rb.ancillary(),
+            Some(RecordRoute::Timed(_time, rb)) => rb.ancillary(),
+            Some(RecordRoute::MalformedKsymbol(skip)) => {
+                return Some(Self::malformed_ksymbol(cursor, &mut self.temp, skip));
+            },
             None => {
                 trace!("read_cpu: no data for cpu={}", ctx.cpu());
                 return None;
@@ -1630,6 +1689,7 @@ impl PerfDataSource for RingBufDataSource {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
     use std::io::Read;
     use std::os::fd::{IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixStream as KsymbolUnixStream;
@@ -2434,23 +2494,202 @@ mod tests {
         let common_attrs = std::rc::Rc::new(RingBufBuilder::common_attributes());
         ring_bufs.insert(known_id, CpuRingBuf::new(0, common_attrs));
 
-        /* First call: encounters the unknown id, advances past just that one
-         * record and returns None so the caller can retry. */
-        let first = RingBufDataSource::read_time(
+        /* The unknown record is skipped and the following one remains readable. */
+        let Some(RecordRoute::Timed(time, _buf)) = RingBufDataSource::read_time(
             &reader,
             &mut cursor,
-            &ring_bufs);
-        assert!(first.is_none());
-        assert_eq!(24, cursor.start());
-
-        /* Second call: now positioned on the known record, returns its time. */
-        let (time, _buf) = RingBufDataSource::read_time(
-            &reader,
-            &mut cursor,
-            &ring_bufs).unwrap();
+            &ring_bufs) else {
+                panic!("expected the known record");
+            };
 
         assert_eq!(known_time, time);
         assert_eq!(24, cursor.start());
+    }
+
+    fn test_ksymbol_record(time: u64, id: u64, name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1000u64.to_ne_bytes());
+        payload.extend_from_slice(&64u32.to_ne_bytes());
+        payload.extend_from_slice(&abi::PERF_RECORD_KSYMBOL_TYPE_BPF.to_ne_bytes());
+        payload.extend_from_slice(&0u16.to_ne_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        payload.resize(abi::align_to_perf_record(payload.len()), 0);
+        payload.extend_from_slice(&0u64.to_ne_bytes()); // pid and tid
+        payload.extend_from_slice(&time.to_ne_bytes());
+        payload.extend_from_slice(&id.to_ne_bytes());
+        let mut record = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+        record
+    }
+
+    fn malformed_ksymbol_ring_drain(per_cpu: bool) {
+        let mut ring0 = InProcessRingBuf::new(1);
+        let mut ring1 = InProcessRingBuf::new(1);
+        let mut ring2 = InProcessRingBuf::new(1);
+        let mut writer0 = ring0.writer();
+        let mut writer1 = ring1.writer();
+        let mut writer2 = ring2.writer();
+        let mut short = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &[], &mut short);
+        writer0.write(&short);
+        let mut invalid_size = short.clone();
+        invalid_size[6..8].copy_from_slice(&0u16.to_ne_bytes());
+        writer0.write(&invalid_size);
+        writer0.write(&test_ksymbol_record(5, 99, "unknown"));
+        let mut unknown_other = Vec::new();
+        let mut trailer = Vec::new();
+        trailer.extend_from_slice(&10u64.to_ne_bytes());
+        trailer.extend_from_slice(&99u64.to_ne_bytes());
+        abi::Header::write(1024, 0, &trailer, &mut unknown_other);
+        writer0.write(&unknown_other);
+        writer2.write(&unknown_other);
+        writer0.write(&test_ksymbol_record(20, 7, "cpu0"));
+        writer0.write(&short);
+        writer1.write(&test_ksymbol_record(10, 7, "cpu1"));
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.readers.push(ring0.create_reader());
+        source.readers.push(ring1.create_reader());
+        source.readers.push(ring2.create_reader());
+        source.cursors.resize_with(3, CpuRingCursor::default);
+        source.cpu_to_reader_index = vec![Some(0), Some(1), Some(2)];
+        source.ring_bufs.insert(
+            7, CpuRingBuf::new(0, Rc::new(RingBufBuilder::common_attributes())));
+
+        let mut session = PerfSession::new(Box::new(source));
+        session.set_read_timeout(Duration::ZERO);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let malformed_seen = seen.clone();
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            malformed_seen.borrow_mut().push("malformed".to_string());
+            Ok(())
+        });
+        let known_seen = seen.clone();
+        let event = session.ksymbol_event();
+        let name = event.format().get_field_ref_unchecked("name[]");
+        event.add_callback(move |data| {
+            known_seen.borrow_mut().push(
+                data.format().get_str(name, data.event_data())?.to_string());
+            Ok(())
+        });
+
+        if per_cpu {
+            session.parse_for_cpu(0).unwrap();
+            session.parse_for_cpu(1).unwrap();
+            session.parse_for_cpu(2).unwrap();
+            session.parse_for_cpu(0).unwrap();
+        } else {
+            session.parse_all().unwrap();
+            session.parse_all().unwrap();
+        }
+
+        let expected = if per_cpu {
+            vec!["malformed", "malformed", "malformed", "cpu0", "malformed", "cpu1"]
+        } else {
+            vec!["malformed", "malformed", "malformed", "cpu1", "cpu0", "malformed"]
+        };
+        assert_eq!(*seen.borrow(), expected);
+        drop(session);
+        for ring in [&mut ring0, &mut ring1, &mut ring2] {
+            let reader = ring.create_reader();
+            let mut cursor = CpuRingCursor::default();
+            reader.begin_reading(&mut cursor);
+            assert!(!cursor.more());
+        }
+    }
+
+    #[test]
+    fn malformed_ksymbols_reach_session_in_merged_ring_drain() {
+        malformed_ksymbol_ring_drain(false);
+    }
+
+    #[test]
+    fn malformed_ksymbols_reach_session_in_per_cpu_ring_drain() {
+        malformed_ksymbol_ring_drain(true);
+    }
+
+    fn truncated_record_ring_drain(per_cpu: bool, partial_header: bool, entry_type: u32) {
+        let mut ring = InProcessRingBuf::new(1);
+        let mut writer = ring.writer();
+        let mut oversized = Vec::new();
+        abi::Header::write(entry_type, 0, &[], &mut oversized);
+        oversized[6..8].copy_from_slice(&64u16.to_ne_bytes());
+        let committed_len = if partial_header {
+            writer.write_raw(&oversized[..4], 4);
+            4
+        } else {
+            writer.write(&oversized);
+            oversized.len()
+        };
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.readers.push(ring.create_reader());
+        source.cursors.push(CpuRingCursor::default());
+        source.cpu_to_reader_index = vec![Some(0)];
+        source.ring_bufs.insert(
+            7, CpuRingBuf::new(0, Rc::new(RingBufBuilder::common_attributes())));
+
+        let mut session = PerfSession::new(Box::new(source));
+        session.set_read_timeout(Duration::ZERO);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let malformed_seen = seen.clone();
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            malformed_seen.borrow_mut().push("malformed".to_string());
+            Ok(())
+        });
+        let known_seen = seen.clone();
+        let event = session.ksymbol_event();
+        let name = event.format().get_field_ref_unchecked("name[]");
+        event.add_callback(move |data| {
+            known_seen.borrow_mut().push(
+                data.format().get_str(name, data.event_data())?.to_string());
+            Ok(())
+        });
+
+        let drain = |session: &mut PerfSession| {
+            if per_cpu {
+                session.parse_for_cpu(0).unwrap();
+            } else {
+                session.parse_all().unwrap();
+            }
+        };
+        drain(&mut session);
+        assert_eq!(*seen.borrow(), vec!["malformed"]);
+        let reader = ring.create_reader();
+        let mut cursor = CpuRingCursor::default();
+        reader.begin_reading(&mut cursor);
+        assert_eq!(cursor.start(), committed_len as u64);
+        assert!(!cursor.more());
+
+        writer.write(&test_ksymbol_record(20, 7, "later"));
+        drain(&mut session);
+        drain(&mut session);
+        assert_eq!(*seen.borrow(), vec!["malformed", "later"]);
+    }
+
+    #[test]
+    fn oversized_ksymbol_does_not_skip_later_merged_data() {
+        truncated_record_ring_drain(false, false, abi::PERF_RECORD_KSYMBOL);
+    }
+
+    #[test]
+    fn oversized_ksymbol_does_not_skip_later_per_cpu_data() {
+        truncated_record_ring_drain(true, false, abi::PERF_RECORD_KSYMBOL);
+    }
+
+    #[test]
+    fn partial_header_does_not_skip_later_merged_data() {
+        truncated_record_ring_drain(false, true, abi::PERF_RECORD_KSYMBOL);
+    }
+
+    #[test]
+    fn oversized_other_record_reports_possible_lifecycle_loss() {
+        for per_cpu in [false, true] {
+            truncated_record_ring_drain(per_cpu, false, abi::PERF_RECORD_SAMPLE);
+        }
     }
 
     #[test]

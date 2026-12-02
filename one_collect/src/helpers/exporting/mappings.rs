@@ -354,6 +354,10 @@ impl ExportMappingLookup {
         &mut self.mappings
     }
 
+    pub(crate) fn add_symbol(&mut self, index: usize, symbol: ExportSymbol) {
+        self.mappings[index].add_symbol(symbol);
+    }
+
     pub(crate) fn invalidate_timed_lookup(&mut self) {
         self.timed_lookup = OnceCell::new();
     }
@@ -551,6 +555,20 @@ mod tests {
             });
             assert_eq!(Some(0), found, "{count} mappings");
         }
+    }
+
+    #[test]
+    fn adding_symbol_preserves_timed_mapping_index() {
+        let mut mappings = ExportMappingLookup::default();
+        for id in 0..16 {
+            mappings.mappings_mut().push(new_map(id as u64, 0, 99, id));
+        }
+        assert_eq!(Some(15), mappings.find_index_where_timed(10, 20, |_| Some(30), |_| true));
+        let cached = mappings.timed_lookup.get().unwrap().as_ref().unwrap() as *const _;
+        mappings.add_symbol(15, ExportSymbol::new(42, 10, 19));
+        assert_eq!(Some(15), mappings.find_index_where_timed(10, 20, |_| Some(30), |_| true));
+        assert_eq!(cached, mappings.timed_lookup.get().unwrap().as_ref().unwrap() as *const _);
+        assert_eq!(42, mappings.mappings()[15].symbols()[0].name_id());
     }
 
     // Mock implementation of ExportSymbolReader for testing

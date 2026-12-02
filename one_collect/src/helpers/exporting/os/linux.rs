@@ -1301,18 +1301,28 @@ impl OSExportMachine {
             let full_data = data.full_data();
             let data = data.event_data();
 
-            let flags = fmt.get_u16(flags, data)?;
-            let unregister = flags & crate::perf_event::abi::PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER != 0;
+            let parsed = || -> anyhow::Result<_> {
+                let time = time_field.get_u64(full_data)?;
+                let flags = fmt.get_u16(flags, data)?;
+                let unregister = flags & crate::perf_event::abi::PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER != 0;
+                let kind = KernelDynamicSymbolKind::from_ksym_type(fmt.get_u16(ksym_type, data)?);
+                let raw_name = fmt.get_str(name, data)?;
+                let name = format!("{} {}", kernel_dynamic_module(kind, raw_name), raw_name);
+                Ok((time, fmt.get_u64(addr, data)?, fmt.get_u32(len, data)? as u64,
+                    kind, unregister, name))
+            };
+            let (time, addr, len, kind, unregister, name) = match parsed() {
+                Ok(record) => record,
+                Err(error) => {
+                    event_machine.borrow_mut().os.bpf_lifecycle_loss = true;
+                    return Err(error);
+                },
+            };
 
-            let kind = KernelDynamicSymbolKind::from_ksym_type(
-                fmt.get_u16(ksym_type, data)?);
-            let raw_name = fmt.get_str(name, data)?;
-            let name = format!("{} {}", kernel_dynamic_module(kind, raw_name), raw_name);
-
-            event_machine.borrow_mut().queue_kernel_dynamic_symbol(
-                time_field.get_u64(full_data)?,
-                fmt.get_u64(addr, data)?,
-                fmt.get_u32(len, data)? as u64,
+            event_machine.borrow_mut().queue_perf_kernel_dynamic_symbol(
+                time,
+                addr,
+                len,
                 kind,
                 unregister,
                 &name);
@@ -1643,11 +1653,6 @@ impl ExportMachineOSHooks for ExportMachine {
         for process in self.procs.values_mut() {
             process.clear_kernel_mappings();
         }
-        let used_mapping_ids: HashSet<usize> = self.procs.values()
-            .flat_map(|process| process.mappings().iter().map(|mapping| mapping.id())
-                .chain(process.mapping_unloads().iter().map(|unload| unload.id())))
-            .collect();
-
         // Cached kernel symbol for in-memory matching.
         // name_id is interned once in Phase 2 so Phase 3 does not pay the
         // hash + bucket-walk + memcmp cost of strings.to_id for every
@@ -1685,6 +1690,10 @@ impl ExportMachineOSHooks for ExportMachine {
             return;
         }
 
+        let used_mapping_ids: HashSet<usize> = self.procs.values()
+            .flat_map(|process| process.mappings().iter().map(|mapping| mapping.id())
+                .chain(process.mapping_unloads().iter().map(|unload| unload.id())))
+            .collect();
         let mut all_addrs: Vec<u64> = all_addrs_set.into_iter().collect();
         all_addrs.sort();
 
@@ -2970,6 +2979,50 @@ mod tests {
         assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC));
     }
 
+    #[test]
+    fn untimed_ksymbol_invalidates_lifetimes_but_reaches_other_callbacks() {
+        use std::cell::RefCell;
+        use crate::perf_event::abi::{
+            PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&BPF_X.to_ne_bytes());
+        payload.extend_from_slice(&64u32.to_ne_bytes());
+        payload.extend_from_slice(&PERF_RECORD_KSYMBOL_TYPE_BPF.to_ne_bytes());
+        payload.extend_from_slice(&PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER.to_ne_bytes());
+        payload.extend_from_slice(b"old\0");
+        let mut record = Vec::new();
+        Header::write(PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+
+        let mut session = PerfSession::new(Box::new(LostDataSource::new(vec![record])));
+        let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+        let exporter = session.build_exporter(settings).unwrap();
+        let seen = Rc::new(RefCell::new(0));
+        let seen_callback = seen.clone();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let errors_callback = errors.clone();
+        session.set_event_error_callback(move |event, _| {
+            errors_callback.borrow_mut().push(event.name().to_owned());
+        });
+        session.ksymbol_event().add_callback(move |_| {
+            *seen_callback.borrow_mut() += 1;
+            Ok(())
+        });
+        {
+            let mut machine = exporter.borrow_mut();
+            add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+            add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X]);
+        }
+
+        session.parse_all().unwrap();
+        assert_eq!(1, *seen.borrow());
+        assert_eq!(&["__ksymbol"], errors.borrow().as_slice());
+        let mut machine = exporter.borrow_mut();
+        assert!(machine.os.bpf_lifecycle_loss);
+        machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "[bpf] old")]));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC));
+    }
+
     struct KallsymsMock {
         symbols: Vec<(u64, u64, &'static str)>,
         index: usize,
@@ -3492,9 +3545,9 @@ mod tests {
         let mut machine = kernel_test_machine();
         let a = "[bpf] bpf_trampoline_1";
         let b = "[bpf] bpf_trampoline_2";
-        add_bpf(&mut machine, SEC, BPF_X, 4096, false, a);
-        add_bpf(&mut machine, 2 * SEC, BPF_X + 128, 4096, false, b);
-        add_bpf(&mut machine, 3 * SEC, BPF_X, 4096, true, a);
+        machine.queue_perf_kernel_dynamic_symbol(SEC, BPF_X, 4096, KernelDynamicSymbolKind::Bpf, false, a);
+        machine.queue_perf_kernel_dynamic_symbol(2 * SEC, BPF_X + 128, 4096, KernelDynamicSymbolKind::Bpf, false, b);
+        machine.queue_perf_kernel_dynamic_symbol(3 * SEC, BPF_X, 4096, KernelDynamicSymbolKind::Bpf, true, a);
         for (time, addr) in [(2 * SEC + 1, BPF_X), (2 * SEC + 1, BPF_X + 1),
             (3 * SEC + 1, BPF_X + 128), (3 * SEC + 1, BPF_X + 129)] {
             add_kernel_sample(&mut machine, 10, time, &[addr]);

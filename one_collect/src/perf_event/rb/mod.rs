@@ -683,6 +683,10 @@ impl CpuRingCursor {
     pub(crate) fn start(&self) -> u64 {
         self.start
     }
+
+    pub(crate) fn remaining(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
 }
 
 pub(crate) struct CpuRingReader {
