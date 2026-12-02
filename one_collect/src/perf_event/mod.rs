@@ -215,27 +215,6 @@ pub trait PerfDataSource {
         &mut self,
         event: &Event) -> IOResult<()>;
 
-    fn add_process_exit_tracepoint(
-        &mut self,
-        _event: &Event) -> IOResult<Vec<u64>> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "process-exit tracepoints are not supported by this source"))
-    }
-
-    fn find_pending_process_exit(
-        &self,
-        _ids: &HashSet<u64>,
-        _claimed: &HashSet<(u32, u32, u64)>,
-        _pid: u32,
-        _tid: u32,
-        _before: u64,
-        _current_cpu: u32) -> IOResult<Option<u64>> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "process-exit look-ahead is not supported by this source"))
-    }
-
     fn begin_reading(&mut self);
 
     fn read(
@@ -381,15 +360,6 @@ pub struct PerfSession {
     lost_event: Event,
     comm_event: Event,
     exit_event: Event,
-    process_exit_event: Event,
-    process_exit_requested: bool,
-    process_exit_tracepoint: Option<(HashSet<u64>, usize)>,
-    process_exit_configured: bool,
-    process_exit_observed: HashSet<(u32, u32)>,
-    process_exit_claimed: HashSet<(u32, u32, u64)>,
-    // Keep the latest fork time after exit to reject older records on other CPUs.
-    process_exit_generations: HashMap<u32, u64>,
-    process_exit_missing_warned: bool,
     fork_event: Event,
     mmap_event: Event,
     lost_samples_event: Event,
@@ -495,14 +465,6 @@ impl PerfSession {
             lost_event: events::lost(),
             comm_event: events::comm(),
             exit_event: events::exit(),
-            process_exit_event: events::process_exit(),
-            process_exit_requested: false,
-            process_exit_tracepoint: None,
-            process_exit_configured: false,
-            process_exit_observed: HashSet::new(),
-            process_exit_claimed: HashSet::new(),
-            process_exit_generations: HashMap::new(),
-            process_exit_missing_warned: false,
             fork_event: events::fork(),
             mmap_event: events::mmap(),
             lost_samples_event: events::lost_samples(),
@@ -560,14 +522,6 @@ impl PerfSession {
 
     pub fn exit_event(&mut self) -> &mut Event {
         &mut self.exit_event
-    }
-
-    pub(crate) fn process_exit_event(&mut self) -> &mut Event {
-        self.process_exit_requested = true;
-        if self.source_enabled && !self.process_exit_configured {
-            self.configure_process_exit_tracking();
-        }
-        &mut self.process_exit_event
     }
 
     pub fn fork_event(&mut self) -> &mut Event {
@@ -817,48 +771,10 @@ impl PerfSession {
 
     pub fn enable(&mut self) -> IOResult<()> {
         debug!("PerfSession::enable: enabling data source");
-        if self.process_exit_requested && !self.process_exit_configured {
-            self.configure_process_exit_tracking();
-        }
-        self.source.enable()?;
         self.source_enabled = true;
+        self.source.enable()?;
         info!("PerfSession enabled");
         Ok(())
-    }
-
-    fn configure_process_exit_tracking(&mut self) {
-        self.process_exit_configured = true;
-        let result = (|| -> IOResult<(HashSet<u64>, usize)> {
-            let tracefs = crate::tracefs::TraceFS::open()?;
-            let mut event = tracefs.find_event("sched", "sched_process_exit")?;
-            let field = event.format().get_field("group_dead")
-                .filter(|field| field.location == LocationType::Static && field.size == 1)
-                .ok_or_else(|| std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "sched_process_exit has no supported group_dead field"))?;
-            let offset = field.offset;
-            event.set_no_cpu_mask_flag();
-            event.set_no_callstack_flag();
-            let ids = self.source.add_process_exit_tracepoint(&event)?;
-            if ids.is_empty() {
-                return Err(std::io::Error::other(
-                    "no process-exit tracepoint events were opened"));
-            }
-            Ok((ids.into_iter().collect(), offset))
-        })();
-
-        match result {
-            Ok(tracepoint) => {
-                self.process_exit_tracepoint = Some(tracepoint);
-                info!("Registered sched_process_exit group_dead for process exit tracking");
-            },
-            Err(error) => {
-                warn!(
-                    "Process exit tracking falls back to leader exit: {}; \
-                     workers may outlive the leader",
-                    error);
-            },
-        }
     }
 
     pub fn disable(&mut self) -> IOResult<()> {
@@ -969,7 +885,6 @@ impl PerfSession {
 
         let perf_data = perf_data.unwrap();
         let header = abi::Header::from_slice(perf_data.raw_data)?;
-        let mut unmatched_process_exit = None;
 
         trace!(
             "parse_perf_data: processing record, entry_type={}, size={}",
@@ -1222,8 +1137,7 @@ impl PerfSession {
                 }
 
                 /* Process if we have an ID to use */
-                if perf_data.ancillary.event_type() == PERF_TYPE_SOFTWARE &&
-                    perf_data.ancillary.config() == PERF_COUNT_SW_BPF_OUTPUT {
+                if perf_data.ancillary.config() == PERF_COUNT_SW_BPF_OUTPUT {
                     /* BPF Event */
                     let full_data = perf_data.raw_data;
 
@@ -1242,41 +1156,6 @@ impl PerfSession {
                                 self.log_errors(&event.borrow());
                             }
                         }
-                    }
-                } else if self.process_exit_tracepoint.as_ref().is_some_and(|(ids, _)| {
-                    self.id_field.try_get_u64(perf_data.raw_data)
-                        .is_some_and(|id| ids.contains(&id))
-                }) {
-                    let (_, group_dead_offset) = self.process_exit_tracepoint.as_ref().unwrap();
-                    let event_data = self.raw_field.get_data(perf_data.raw_data);
-                    match (
-                        event_data.get(*group_dead_offset),
-                        self.pid_field.try_get_u32(perf_data.raw_data),
-                        self.tid_field.try_get_u32(perf_data.raw_data),
-                    ) {
-                        (Some(group_dead), Some(pid), Some(tid)) => {
-                            let time = self.time_field.try_get_u64(perf_data.raw_data);
-                            let stale = time.is_some_and(|time| {
-                                self.process_exit_generations.get(&pid)
-                                    .is_some_and(|generation| time < *generation)
-                            });
-                            if pid == tid {
-                                let claimed = time.is_some_and(|time| {
-                                    self.process_exit_claimed.remove(&(pid, tid, time))
-                                });
-                                if !claimed && !stale {
-                                    self.process_exit_observed.insert((pid, tid));
-                                }
-                            }
-                            if *group_dead != 0 && !stale {
-                                self.process_exit_event.process(
-                                    perf_data.raw_data,
-                                    &pid.to_ne_bytes(),
-                                    &mut self.errors);
-                                self.log_errors(&self.process_exit_event);
-                            }
-                        },
-                        _ => warn!("Incomplete sched_process_exit sample"),
                     }
                 } else if let Some(id) = &id {
                     /* Tracepoint Event */
@@ -1355,8 +1234,6 @@ impl PerfSession {
             abi::PERF_RECORD_LOST => {
                 let offset = abi::Header::data_offset();
 
-                self.process_exit_observed.clear();
-                self.process_exit_claimed.clear();
                 self.lost_event.process(
                     perf_data.raw_data,
                     &perf_data.raw_data[offset..],
@@ -1384,67 +1261,11 @@ impl PerfSession {
                     &perf_data.raw_data[offset..],
                     &mut self.errors);
 
-                for error in &self.errors {
-                    if let Some(callback) = &self.event_error_callback {
-                        callback(&self.exit_event, error);
-                    } else {
-                        error!("Event '{}': {}", self.exit_event.name(), error);
-                    }
-                }
-                self.errors.clear();
-
-                if self.process_exit_requested {
-                    if let Some(data) = perf_data.raw_data.get(offset..offset + 12) {
-                        let pid = u32::from_ne_bytes(data[0..4].try_into()?);
-                        let tid = u32::from_ne_bytes(data[8..12].try_into()?);
-                        let time = self.time_field.try_get_u64(perf_data.raw_data);
-                        let stale = time.is_some_and(|time| {
-                            self.process_exit_generations.get(&pid)
-                                .is_some_and(|generation| time < *generation)
-                        });
-                        if pid == tid && !stale {
-                            let missing = self.process_exit_tracepoint.is_some() &&
-                                !self.process_exit_observed.remove(&(pid, tid));
-                            if missing {
-                                unmatched_process_exit = Some((
-                                    pid,
-                                    tid,
-                                    time,
-                                    perf_data.ancillary.cpu(),
-                                    perf_data.raw_data.to_vec(),
-                                ));
-                            } else if self.process_exit_tracepoint.is_none() {
-                                self.process_exit_event.process(
-                                    perf_data.raw_data,
-                                    &pid.to_ne_bytes(),
-                                    &mut self.errors);
-                                self.log_errors(&self.process_exit_event);
-                            }
-                        }
-                    } else {
-                        warn!("Incomplete PERF_RECORD_EXIT");
-                    }
-                }
+                self.log_errors(&self.exit_event);
             },
 
             abi::PERF_RECORD_FORK => {
                 let offset = abi::Header::data_offset();
-
-                if self.process_exit_requested {
-                    if let Some(data) = perf_data.raw_data.get(offset..offset + 12) {
-                        let pid = u32::from_ne_bytes(data[0..4].try_into()?);
-                        let tid = u32::from_ne_bytes(data[8..12].try_into()?);
-                        if pid == tid {
-                            if let Some(time) = self.time_field.try_get_u64(perf_data.raw_data) {
-                                let generation = self.process_exit_generations.entry(pid).or_insert(time);
-                                if time >= *generation {
-                                    *generation = time;
-                                    self.process_exit_observed.remove(&(pid, tid));
-                                }
-                            }
-                        }
-                    }
-                }
 
                 self.fork_event.process(
                     perf_data.raw_data,
@@ -1468,8 +1289,6 @@ impl PerfSession {
             abi::PERF_RECORD_LOST_SAMPLES => {
                 let offset = abi::Header::data_offset();
 
-                self.process_exit_observed.clear();
-                self.process_exit_claimed.clear();
                 self.lost_samples_event.process(
                     perf_data.raw_data,
                     &perf_data.raw_data[offset..],
@@ -1496,42 +1315,6 @@ impl PerfSession {
 
         /* Always clear errors */
         self.errors.clear();
-
-        if let Some((pid, tid, time, cpu, data)) = unmatched_process_exit {
-            let pending = match (self.process_exit_tracepoint.as_ref(), time) {
-                (Some((ids, _)), Some(time)) => {
-                    match self.source.find_pending_process_exit(
-                        ids, &self.process_exit_claimed, pid, tid, time, cpu) {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            warn!("Process-exit look-ahead failed: {}", error);
-                            None
-                        },
-                    }
-                },
-                _ => None,
-            };
-            let pending = pending.filter(|time| {
-                self.process_exit_generations.get(&pid)
-                    .is_none_or(|generation| time >= generation)
-            });
-            if let Some(time) = pending {
-                self.process_exit_claimed.insert((pid, tid, time));
-            } else {
-                if !self.process_exit_missing_warned {
-                    warn!(
-                        "No matching sched_process_exit sample was found for a leader exit; \
-                         falling back to leader exit for this record");
-                    self.process_exit_missing_warned = true;
-                }
-                self.process_exit_event.process(
-                    &data,
-                    &pid.to_ne_bytes(),
-                    &mut self.errors);
-                self.log_errors(&self.process_exit_event);
-                self.errors.clear();
-            }
-        }
 
         Ok(true)
     }
@@ -1740,7 +1523,6 @@ impl PerfSession {
 mod tests {
     use super::*;
 
-    use std::cell::RefCell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1751,7 +1533,6 @@ mod tests {
         attr: Rc<perf_event_attr>,
         index: usize,
         cpu: u32,
-        pending_exit: Option<(u32, u32, u64)>,
     }
 
     impl MockData {
@@ -1769,7 +1550,6 @@ mod tests {
                 attr: Rc::new(attr),
                 index: 0,
                 cpu: 0,
-                pending_exit: None,
             }
         }
 
@@ -1808,22 +1588,6 @@ mod tests {
         fn add_event(
             &mut self,
             _event: &Event) -> IOResult<()> { Ok(()) }
-
-        fn find_pending_process_exit(
-            &self,
-            _ids: &HashSet<u64>,
-            claimed: &HashSet<(u32, u32, u64)>,
-            pid: u32,
-            tid: u32,
-            before: u64,
-            _current_cpu: u32) -> IOResult<Option<u64>> {
-            Ok(self.pending_exit
-                .filter(|&(p, t, time)| {
-                    p == pid && t == tid && time <= before &&
-                        !claimed.contains(&(p, t, time))
-                })
-                .map(|(_, _, time)| time))
-        }
 
         fn begin_reading(&mut self) { }
 
@@ -1882,221 +1646,6 @@ mod tests {
         fn end_reading_cpu(
             &mut self,
             _ctx: &CpuReadContext) { }
-    }
-
-    fn test_exit_record(pid: u32, tid: u32, time: u64) -> Vec<u8> {
-        let mut payload = Vec::new();
-        for value in [pid, 1, tid, 1] {
-            payload.extend_from_slice(&value.to_ne_bytes());
-        }
-        payload.extend_from_slice(&time.to_ne_bytes());
-        payload.extend_from_slice(&pid.to_ne_bytes());
-        payload.extend_from_slice(&tid.to_ne_bytes());
-        payload.extend_from_slice(&time.to_ne_bytes());
-        payload.extend_from_slice(&1u64.to_ne_bytes());
-        let mut record = Vec::new();
-        abi::Header::write(abi::PERF_RECORD_EXIT, 0, &payload, &mut record);
-        record
-    }
-
-    fn test_exit_sample(id: u64, pid: u32, tid: u32, time: u64, group_dead: u8) -> Vec<u8> {
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&id.to_ne_bytes());
-        payload.extend_from_slice(&pid.to_ne_bytes());
-        payload.extend_from_slice(&tid.to_ne_bytes());
-        payload.extend_from_slice(&time.to_ne_bytes());
-        payload.extend_from_slice(&36u32.to_ne_bytes());
-        let mut raw = [0u8; 36];
-        raw[..2].copy_from_slice(&265u16.to_ne_bytes());
-        raw[32] = group_dead;
-        payload.extend_from_slice(&raw);
-        let mut record = Vec::new();
-        abi::Header::write(abi::PERF_RECORD_SAMPLE, 0, &payload, &mut record);
-        record
-    }
-
-    fn parse_test_record(session: &mut PerfSession, record: &[u8]) {
-        let attributes = perf_event_attr {
-            event_type: PERF_TYPE_TRACEPOINT,
-            config: 265,
-            flags: FLAG_SAMPLE_ID_ALL,
-            sample_type: PERF_SAMPLE_IDENTIFIER | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_RAW,
-            ..Default::default()
-        };
-        let data = PerfData {
-            ancillary: AncillaryData {
-                cpu: 0,
-                attributes: Rc::new(attributes),
-            },
-            raw_data: record,
-        };
-        session.parse_perf_data(Some(data), None).unwrap();
-    }
-
-    fn observe_process_exits(session: &mut PerfSession) -> Rc<RefCell<Vec<(u32, u64)>>> {
-        let results = Rc::new(RefCell::new(Vec::new()));
-        let observed = results.clone();
-        let time = session.time_data_ref();
-        let event = session.process_exit_event();
-        let pid = event.format().get_field_ref_unchecked("pid");
-        event.add_callback(move |data| {
-            observed.borrow_mut().push((
-                data.format().get_u32(pid, data.event_data())?,
-                time.get_u64(data.full_data())?,
-            ));
-            Ok(())
-        });
-        results
-    }
-
-    #[test]
-    fn process_exit_tracepoint_waits_for_last_thread() {
-        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-        let exits = observe_process_exits(&mut session);
-        session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-        let user_samples = Rc::new(RefCell::new(0));
-        let count = user_samples.clone();
-        let mut user_event = Event::new(265, "sched_process_exit".into());
-        user_event.add_callback(move |_| {
-            *count.borrow_mut() += 1;
-            Ok(())
-        });
-        session.events.insert(265, user_event);
-
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 123, 11, 0));
-        parse_test_record(&mut session, &test_exit_record(123, 123, 12));
-        parse_test_record(&mut session, &test_exit_sample(43, 123, 456, 20, 1));
-        assert!(exits.borrow().is_empty());
-        assert_eq!(*user_samples.borrow(), 1);
-
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 30, 1));
-        parse_test_record(&mut session, &test_exit_record(123, 456, 31));
-        assert_eq!(&*exits.borrow(), &[(123, 30)]);
-        assert_eq!(*user_samples.borrow(), 1);
-    }
-
-    #[test]
-    fn process_exit_tracepoint_handles_worker_first() {
-        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-        let exits = observe_process_exits(&mut session);
-        session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 10, 0));
-        parse_test_record(&mut session, &test_exit_record(123, 456, 11));
-        assert!(exits.borrow().is_empty());
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 123, 20, 1));
-        parse_test_record(&mut session, &test_exit_record(123, 123, 21));
-        assert_eq!(&*exits.borrow(), &[(123, 20)]);
-    }
-
-    #[test]
-    fn process_exit_tracepoint_on_another_cpu_precedes_fallback() {
-        let mut source = MockData::new(0, 0);
-        source.pending_exit = Some((123, 123, 11));
-        let mut session = PerfSession::new(Box::new(source));
-        let exits = observe_process_exits(&mut session);
-        session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-
-        parse_test_record(&mut session, &test_exit_record(123, 123, 12));
-        assert!(exits.borrow().is_empty());
-        assert!(!session.process_exit_missing_warned);
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 123, 11, 0));
-        assert!(session.process_exit_observed.is_empty());
-        assert!(session.process_exit_claimed.is_empty());
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 30, 1));
-        assert_eq!(&*exits.borrow(), &[(123, 30)]);
-    }
-
-    #[test]
-    fn process_exit_tracepoint_on_another_cpu_handles_last_leader() {
-        let mut source = MockData::new(0, 0);
-        source.pending_exit = Some((123, 123, 11));
-        let mut session = PerfSession::new(Box::new(source));
-        let exits = observe_process_exits(&mut session);
-        session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-
-        parse_test_record(&mut session, &test_exit_record(123, 123, 12));
-        assert!(exits.borrow().is_empty());
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 123, 11, 1));
-        assert_eq!(&*exits.borrow(), &[(123, 11)]);
-        assert!(session.process_exit_claimed.is_empty());
-    }
-
-    #[test]
-    fn process_exit_ignores_records_older_than_reused_pid() {
-        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-        let exits = observe_process_exits(&mut session);
-        session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-        let mut fork = test_exit_record(123, 123, 20);
-        fork[..4].copy_from_slice(&abi::PERF_RECORD_FORK.to_ne_bytes());
-        parse_test_record(&mut session, &fork);
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 123, 21, 0));
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 123, 11, 1));
-        parse_test_record(&mut session, &test_exit_record(123, 123, 12));
-        parse_test_record(&mut session, &test_exit_record(123, 123, 22));
-        assert!(exits.borrow().is_empty());
-        assert!(!session.process_exit_missing_warned);
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 30, 1));
-        assert_eq!(&*exits.borrow(), &[(123, 30)]);
-        parse_test_record(&mut session, &test_exit_sample(42, 123, 789, 15, 1));
-        parse_test_record(&mut session, &test_exit_record(123, 123, 16));
-        assert_eq!(&*exits.borrow(), &[(123, 30)]);
-    }
-
-    #[test]
-    fn process_exit_fallback_keeps_reused_pid_generation() {
-        for tracepoint in [false, true] {
-            let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-            let exits = observe_process_exits(&mut session);
-            if tracepoint {
-                session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-            }
-            let mut fork = test_exit_record(123, 123, 20);
-            fork[..4].copy_from_slice(&abi::PERF_RECORD_FORK.to_ne_bytes());
-            parse_test_record(&mut session, &fork);
-            parse_test_record(&mut session, &test_exit_record(123, 123, 22));
-            parse_test_record(&mut session, &test_exit_record(123, 123, 12));
-            if tracepoint {
-                parse_test_record(&mut session, &test_exit_sample(42, 123, 456, 11, 1));
-            }
-            assert_eq!(&*exits.borrow(), &[(123, 22)]);
-        }
-    }
-
-    #[test]
-    fn process_exit_missing_tracepoint_uses_fallback() {
-        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-        let exits = observe_process_exits(&mut session);
-        session.process_exit_tracepoint = Some((HashSet::from([42]), 32));
-
-        parse_test_record(&mut session, &test_exit_record(123, 456, 10));
-        assert!(exits.borrow().is_empty());
-        assert!(!session.process_exit_missing_warned);
-        parse_test_record(&mut session, &test_exit_record(123, 123, 20));
-        assert_eq!(&*exits.borrow(), &[(123, 20)]);
-        assert!(session.process_exit_missing_warned);
-    }
-
-    #[test]
-    fn process_exit_fallback_uses_leader_exit() {
-        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-        let exits = observe_process_exits(&mut session);
-
-        parse_test_record(&mut session, &test_exit_record(123, 456, 10));
-        assert!(exits.borrow().is_empty());
-        parse_test_record(&mut session, &test_exit_record(123, 123, 20));
-        parse_test_record(&mut session, &test_exit_record(123, 789, 30));
-        assert_eq!(&*exits.borrow(), &[(123, 20)]);
-    }
-
-    #[test]
-    fn process_exit_subscription_after_enable_configures_tracking() {
-        let mut session = PerfSession::new(Box::new(MockData::new(0, 0)));
-        session.enable().unwrap();
-        assert!(!session.process_exit_configured);
-
-        observe_process_exits(&mut session);
-        assert!(session.process_exit_configured);
     }
 
     #[test]

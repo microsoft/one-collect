@@ -1232,20 +1232,28 @@ impl OSExportMachine {
                 time_field.get_u64(full_data)?)
         });
 
-        /* Hook process exits */
+        /* Hook exit records */
         let time_field = session.time_data_ref();
-        let event = session.process_exit_event();
+        let event = session.exit_event();
         let event_machine = machine.clone();
         let fmt = event.format();
         let pid = fmt.get_field_ref_unchecked("pid");
+        let tid = fmt.get_field_ref_unchecked("tid");
 
         event.add_callback(move |data| {
             let fmt = data.format();
             let full_data = data.full_data();
             let data = data.event_data();
 
+            let pid = fmt.get_u32(pid, data)?;
+            let tid = fmt.get_u32(tid, data)?;
+
+            if pid != tid {
+                return Ok(());
+            }
+
             event_machine.borrow_mut().add_comm_exit(
-                fmt.get_u32(pid, data)?,
+                pid,
                 time_field.get_u64(full_data)?)
         });
 
@@ -1768,10 +1776,6 @@ impl ExportBuilderHelp for RingBufSessionBuilder {
             }
 
             builder = builder.with_tracepoint_events(tracepoint);
-        } else {
-            let tracepoint = builder.take_tracepoint_events()
-                .unwrap_or_else(RingBufBuilder::for_tracepoint);
-            builder = builder.with_tracepoint_events(tracepoint);
         }
 
         builder = builder.with_kernel_events(kernel);
@@ -2004,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn process_exit_sets_process_exit_time() {
+    fn thread_exit_does_not_set_process_exit_time() {
         let source = LostDataSource::new(Vec::new());
         let mut session = PerfSession::new(Box::new(source));
         let settings = ExportSettings::new(CallstackHelper::new());
@@ -2012,18 +2016,28 @@ mod tests {
         exporter.borrow_mut().add_comm_exec(123, "test", 1).unwrap();
 
         let time_field = session.time_data_ref();
-        time_field.update(4, 8);
+        time_field.update(16, 8);
         let mut errors = Vec::new();
 
-        let mut data = Vec::new();
-        data.extend_from_slice(&123u32.to_ne_bytes());
-        data.extend_from_slice(&30u64.to_ne_bytes());
-        session.process_exit_event().process(&data, &data[..4], &mut errors);
+        for (tid, time, expected_exit) in [
+            (456u32, 10u64, None),
+            (123, 20, Some(20)),
+            (789, 30, Some(20)),
+        ] {
+            let mut data = Vec::new();
+            data.extend_from_slice(&123u32.to_ne_bytes());
+            data.extend_from_slice(&1u32.to_ne_bytes());
+            data.extend_from_slice(&tid.to_ne_bytes());
+            data.extend_from_slice(&1u32.to_ne_bytes());
+            data.extend_from_slice(&time.to_ne_bytes());
 
-        assert!(errors.is_empty(), "{:?}", errors);
-        assert_eq!(
-            exporter.borrow().find_process(123).unwrap().exit_time_qpc(),
-            Some(30));
+            session.exit_event().process(&data, &data, &mut errors);
+
+            assert!(errors.is_empty(), "{:?}", errors);
+            assert_eq!(
+                exporter.borrow().find_process(123).unwrap().exit_time_qpc(),
+                expected_exit);
+        }
     }
 
     #[test]

@@ -27,16 +27,9 @@ without per-language support. The unwinding implementation lives in the internal
 `ruwind` module; the types it surfaces in the public API are re-exported from
 the `one_collect::unwind` module.
 
-On Linux, process exit tracking uses the `sched_process_exit` tracepoint's
-`group_dead` field when available. If the field is unavailable, or a matching
-tracepoint sample cannot be found for a leader exit record, tracking falls back
-to the thread-group leader's exit and logs a warning. Samples queued on another
-CPU are checked without consuming that CPU's events. A missing sample may have
-been lost or filtered. A leader can exit before its workers, so this fallback
-can report an early process exit and discard unwind state while workers are
-still running. To reject delayed events from an older process with a reused PID,
-tracking retains the latest observed fork time for each PID until the session
-ends; memory use therefore grows with the number of distinct observed PIDs.
+On Linux, exported process exit times and unwinding cleanup use the thread-group
+leader's exit. If the leader exits while other threads continue running, the
+reported process lifetime ends early and unwinding state is removed early.
 
 ## Pre-release software
 

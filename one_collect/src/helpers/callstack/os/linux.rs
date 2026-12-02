@@ -152,7 +152,12 @@ impl MachineState {
 
     fn exit(
         &mut self,
-        pid: u32) {
+        pid: u32,
+        tid: u32) {
+        if pid != tid {
+            return;
+        }
+
         self.machine.remove_process(pid);
         debug!("Process removed from callstack tracking: pid={}", pid);
     }
@@ -567,12 +572,6 @@ impl CallstackHelp for RingBufSessionBuilder {
                     return;
                 }
 
-                if !external_lookup {
-                    let tracepoint = builder.take_tracepoint_events()
-                        .unwrap_or_else(RingBufBuilder::for_tracepoint);
-                    builder.replace_tracepoint_events(tracepoint);
-                }
-
                 let events = builder
                     .take_kernel_events()
                     .unwrap_or_else(RingBufBuilder::for_kernel)
@@ -753,10 +752,11 @@ impl CallstackHelp for RingBufSessionBuilder {
                     Ok(())
                 });
 
-                /* Hook process exits */
-                let event = session.process_exit_event();
+                /* Hook exit records */
+                let event = session.exit_event();
                 let fmt = event.format();
                 let pid = fmt.get_field_ref_unchecked("pid");
+                let tid = fmt.get_field_ref_unchecked("tid");
                 let state = session_state.clone();
 
                 event.add_callback(move |data| {
@@ -764,9 +764,10 @@ impl CallstackHelp for RingBufSessionBuilder {
                     let data = data.event_data();
 
                     let pid = fmt.get_u32(pid, data)?;
+                    let tid = fmt.get_u32(tid, data)?;
 
                     state.write(|state| {
-                        state.exit(pid);
+                        state.exit(pid, tid);
                     });
 
                     Ok(())
@@ -781,15 +782,17 @@ mod tests {
     use crate::tracefs::TraceFS;
 
     #[test]
-    fn process_exit_removes_process_unwind_state() {
+    fn thread_exit_preserves_process_unwind_state() {
         let mut state = MachineState::new();
         state.add_comm_exec(123);
         state.add_mmap_exec(123, 0x1000, 0x1000, 0, 0, 0, 0, "[anonymous]");
 
+        state.exit(123, 456);
+
         let process = state.machine.find_process(123).unwrap();
         assert!(process.find(0x1000).is_some());
 
-        state.exit(123);
+        state.exit(123, 123);
 
         assert!(state.machine.find_process(123).is_none());
     }
