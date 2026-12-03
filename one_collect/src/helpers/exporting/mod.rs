@@ -2080,8 +2080,14 @@ impl ExportMachine {
 
     pub fn resolve_local_anon_symbols(&mut self) {
         /* Dynamic symbols need to be mapped before resolving */
+        let mut used_mapping_ids: HashSet<_> = self.procs.values()
+            .flat_map(|process| {
+                process.mappings().iter().map(|mapping| mapping.id())
+                    .chain(process.mapping_unloads().iter().map(|unload| unload.id()))
+            })
+            .collect();
         for proc in self.procs.values_mut() {
-            proc.add_dynamic_symbol_mappings(&mut self.map_index);
+            proc.add_dynamic_symbol_mappings_with_used_ids(&mut self.map_index, &mut used_mapping_ids);
         }
 
         self.os_resolve_local_anon_symbols();

@@ -707,16 +707,14 @@ impl Unwindable for ExportProcess {
 impl ExportProcess {
     fn allocate_dynamic_mapping_id(
         &self,
-        map_index: &mut usize) -> usize {
-        let used: HashSet<_> = self.mappings.mappings().iter()
-            .map(|mapping| mapping.id())
-            .chain(self.mapping_unloads.iter().map(|unload| unload.id()))
-            .collect();
+        map_index: &mut usize,
+        used: &mut HashSet<usize>) -> usize {
         while used.contains(map_index) {
             *map_index += 1;
         }
         let id = *map_index;
         *map_index += 1;
+        used.insert(id);
         id
     }
 
@@ -965,6 +963,17 @@ impl ExportProcess {
     pub fn add_dynamic_symbol_mappings(
         &mut self,
         map_index: &mut usize) {
+        let mut used_mapping_ids: HashSet<_> = self.mappings.mappings().iter()
+            .map(|mapping| mapping.id())
+            .chain(self.mapping_unloads.iter().map(|unload| unload.id()))
+            .collect();
+        self.add_dynamic_symbol_mappings_with_used_ids(map_index, &mut used_mapping_ids);
+    }
+
+    pub(crate) fn add_dynamic_symbol_mappings_with_used_ids(
+        &mut self,
+        map_index: &mut usize,
+        used_mapping_ids: &mut HashSet<usize>) {
         /* Sort by symbol address range */
         self.dyn_symbols.sort_by(|a,b| {
             b.symbol().start().cmp(&a.symbol().start())
@@ -1039,7 +1048,7 @@ impl ExportProcess {
 
                     /* Add a new mapping if needed */
                     if !found {
-                        let mapping_id = self.allocate_dynamic_mapping_id(map_index);
+                        let mapping_id = self.allocate_dynamic_mapping_id(map_index, used_mapping_ids);
                         let mut mapping = ExportMapping::new(
                             time,
                             0,
@@ -1479,6 +1488,32 @@ mod tests {
 
         let mapping = process.find_mapping(0x2000, Some(5)).unwrap();
         assert_ne!(0, mapping.id());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fallback_mapping_id_skips_ids_used_by_another_process() {
+        let mut existing_process = ExportProcess::new(1);
+        existing_process.add_mapping(new_mapping(0, 0x1000, 0x1fff, 0));
+        existing_process.add_mapping_unload(ExportMappingUnload::new(10, 0, 0x1000, 0x1fff));
+
+        let mut process = ExportProcess::new(2);
+        process.add_mapping(new_mapping(0, 0x3000, 0x3fff, 5));
+        process.add_mapping_unload(ExportMappingUnload::new(10, 5, 0x3000, 0x3fff));
+        process.dyn_symbols.push(ExportTimeSymbol::new(
+            5, ExportSymbol::new(1, 0x2000, 0x20ff)));
+
+        let mut used_mapping_ids: HashSet<_> = existing_process.mappings().iter()
+            .map(|mapping| mapping.id())
+            .chain(existing_process.mapping_unloads().iter().map(|unload| unload.id()))
+            .collect();
+        used_mapping_ids.extend(process.mappings().iter().map(|mapping| mapping.id()));
+        used_mapping_ids.extend(process.mapping_unloads().iter().map(|unload| unload.id()));
+
+        let mut index = 0;
+        process.add_dynamic_symbol_mappings_with_used_ids(&mut index, &mut used_mapping_ids);
+
+        assert_eq!(1, process.find_mapping(0x2000, Some(5)).unwrap().id());
     }
 
     #[test]
