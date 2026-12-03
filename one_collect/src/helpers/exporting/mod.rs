@@ -1339,6 +1339,7 @@ struct PendingKernelDynamicSymbol {
     kind: KernelDynamicSymbolKind,
     unregister: bool,
     name_id: usize,
+    perf_extent_normalized: bool,
 }
 
 pub struct ExportMachine {
@@ -1883,7 +1884,7 @@ impl ExportMachine {
         kind: KernelDynamicSymbolKind,
         unregister: bool,
         name: &str) {
-        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name);
+        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name, false);
     }
 
     /// Returns the reconciled symbols. On Linux, new records and snapshots
@@ -1901,10 +1902,11 @@ impl ExportMachine {
         len: u64,
         kind: KernelDynamicSymbolKind,
         unregister: bool,
-        name: &str) {
+        name: &str,
+        perf_extent_normalized: bool) {
         let name_id = self.strings.to_id(name);
         self.kernel_dynamic_events.push(PendingKernelDynamicSymbol {
-            time, address, len, kind, unregister, name_id,
+            time, address, len, kind, unregister, name_id, perf_extent_normalized,
         });
         self.kernel_dynamic_needs_replay = true;
     }
@@ -1918,14 +1920,16 @@ impl ExportMachine {
         kind: KernelDynamicSymbolKind,
         unregister: bool,
         name: &str) {
-        let len = if name.starts_with("[bpf] bpf_trampoline_") && len != 0 &&
-            address.checked_add(len).is_some() {
+        let perf_extent_normalized = name.starts_with("[bpf] bpf_trampoline_") && len != 0 &&
+            address.checked_add(len).is_some();
+        let len = if perf_extent_normalized {
             self.kernel_dynamic_symbols.mask_uncertain_range(address, len);
             1
         } else {
             len
         };
-        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name);
+        self.queue_kernel_dynamic_symbol(
+            time, address, len, kind, unregister, name, perf_extent_normalized);
     }
 
     #[cfg(target_os = "linux")]
@@ -1937,10 +1941,45 @@ impl ExportMachine {
         self.kernel_dynamic_symbols.reset_for_replay();
         let mut pending = self.kernel_dynamic_events.clone();
         pending.sort_by_key(|event| event.time);
+        let mut manual_extents = HashMap::<
+            (u64, KernelDynamicSymbolKind, usize), Vec<u64>>::new();
         let mut first = 0;
         while first < pending.len() {
             let end = first + pending[first..].partition_point(|event| event.time == pending[first].time);
-            let group = &pending[first..end];
+            let raw_group = &pending[first..end];
+            let mut group = raw_group.to_vec();
+            for event in &mut group {
+                if !event.perf_extent_normalized {
+                    continue;
+                }
+                let identity = (event.address, event.kind, event.name_id);
+                let exact = raw_group.iter()
+                    .find(|candidate| !candidate.perf_extent_normalized &&
+                        candidate.address == event.address &&
+                        candidate.kind == event.kind &&
+                        candidate.name_id == event.name_id &&
+                        candidate.unregister == event.unregister)
+                    .map(|candidate| candidate.len)
+                    .or_else(|| manual_extents.get(&identity).and_then(|lengths| lengths.last().copied()));
+                if let Some(exact) = exact {
+                    event.len = exact;
+                }
+            }
+            for event in raw_group.iter().filter(|event| !event.perf_extent_normalized) {
+                let identity = (event.address, event.kind, event.name_id);
+                if event.unregister {
+                    if let Some(lengths) = manual_extents.get_mut(&identity) {
+                        if let Some(index) = lengths.iter().rposition(|len| *len == event.len) {
+                            lengths.remove(index);
+                        }
+                        if lengths.is_empty() {
+                            manual_extents.remove(&identity);
+                        }
+                    }
+                } else {
+                    manual_extents.entry(identity).or_default().push(event.len);
+                }
+            }
             if group.len() == 1 {
                 self.apply_kernel_dynamic_symbol(group[0]);
                 first = end;
@@ -2483,6 +2522,37 @@ mod tests {
         machine.apply_pending_kernel_dynamic_symbols();
         assert_eq!(1, machine.kernel_dynamic_symbols().stats().invalid);
         assert!(!machine.kernel_dynamic_symbols.has_uncertain_ranges());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_time_manual_trampoline_extent_wins_over_perf_page_extent() {
+        const X: u64 = 0xffffffffc0004000;
+        const NAME: &str = "[bpf] bpf_trampoline_exact";
+        for perf_first in [false, true] {
+            let mut machine = dynamic_test_machine();
+            if perf_first {
+                machine.queue_perf_kernel_dynamic_symbol(
+                    10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            }
+            machine.add_kernel_dynamic_symbol(
+                10, X, 128, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            if !perf_first {
+                machine.queue_perf_kernel_dynamic_symbol(
+                    10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            }
+            machine.add_kernel_dynamic_symbol(
+                20, X, 128, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            machine.queue_perf_kernel_dynamic_symbol(
+                20, X, 4096, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+
+            machine.apply_pending_kernel_dynamic_symbols();
+
+            assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 128, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 64, 20));
+            assert_eq!(128, machine.kernel_dynamic_symbols().symbols()[0].len());
+        }
     }
 
     #[cfg(target_os = "linux")]

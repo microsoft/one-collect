@@ -3477,9 +3477,9 @@ mod tests {
     fn kernel_mappings_order_records_from_independently_drained_cpus() {
         let mut machine = kernel_test_machine();
         machine.queue_kernel_dynamic_symbol(2 * SEC, BPF_X, 64,
-            KernelDynamicSymbolKind::Bpf, true, "[bpf] a");
+            KernelDynamicSymbolKind::Bpf, true, "[bpf] a", false);
         machine.queue_kernel_dynamic_symbol(SEC, BPF_X, 64,
-            KernelDynamicSymbolKind::Bpf, false, "[bpf] a");
+            KernelDynamicSymbolKind::Bpf, false, "[bpf] a", false);
         add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
         add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
         let mut kallsyms = KallsymsMock::new(vec![]);
@@ -3492,7 +3492,7 @@ mod tests {
     fn manual_and_perf_lifecycle_records_are_reconciled_together() {
         let mut machine = kernel_test_machine();
         machine.queue_kernel_dynamic_symbol(SEC, BPF_X, 64,
-            KernelDynamicSymbolKind::Bpf, false, "[bpf] a");
+            KernelDynamicSymbolKind::Bpf, false, "[bpf] a", false);
         machine.add_kernel_dynamic_symbol(2 * SEC, BPF_X, 64,
             KernelDynamicSymbolKind::Bpf, true, "[bpf] a");
         add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);

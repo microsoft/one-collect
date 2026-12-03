@@ -608,7 +608,7 @@ impl RingBufDataSource {
          * redirect them to the kernel leader buffers on the
          * same CPU.
          */
-        for i in 0..cpu_count() {
+        for (&i, &leader_id) in leader_ids {
             /* Only enable online/target CPUs */
             if let Some(target_cpus) = target_cpus {
                 if !target_cpus.contains(&(i as u16)) {
@@ -616,7 +616,6 @@ impl RingBufDataSource {
                 }
             }
 
-            let leader_id = leader_ids[&i];
             let leader = &ring_bufs[&leader_id];
             let mut cpu_buf = common_buf.for_cpu(i);
 
@@ -804,6 +803,8 @@ impl RingBufDataSource {
             "RingBufDataSource::build: pages={}, target_pids={:?}",
             self.pages, self.target_pids
         );
+
+        PerfSession::increase_nofile_limit();
 
         let empty_pids = Vec::new();
 

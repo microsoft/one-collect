@@ -415,10 +415,7 @@ impl Drop for PerfSession {
 }
 
 impl PerfSession {
-    pub fn new(
-        source: Box<dyn PerfDataSource>) -> Self {
-        debug!("PerfSession::new: creating new PerfSession");
-
+    pub(crate) fn increase_nofile_limit() {
         /* Increase rlimit for open files */
         unsafe {
             let mut limit = libc::rlimit {
@@ -432,20 +429,25 @@ impl PerfSession {
                 let result = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
                 if result == 0 {
                     debug!(
-                        "PerfSession::new: increased rlimit NOFILE from {} to {}",
+                        "PerfSession::increase_nofile_limit: increased rlimit NOFILE from {} to {}",
                         old_cur, limit.rlim_max
                     );
-                } else {
-                    if enabled!(Level::WARN) {
-                        let error = std::io::Error::last_os_error();
-                        warn!(
-                            "PerfSession::new: setrlimit failed, attempted to increase from {} to {}, error={}",
-                            old_cur, limit.rlim_max, error
-                        );
-                    }
+                } else if enabled!(Level::WARN) {
+                    let error = std::io::Error::last_os_error();
+                    warn!(
+                        "PerfSession::increase_nofile_limit: setrlimit failed, attempted to increase from {} to {}, error={}",
+                        old_cur, limit.rlim_max, error
+                    );
                 }
             }
         }
+    }
+
+    pub fn new(
+        source: Box<dyn PerfDataSource>) -> Self {
+        debug!("PerfSession::new: creating new PerfSession");
+
+        Self::increase_nofile_limit();
 
         let session = Self {
             source,

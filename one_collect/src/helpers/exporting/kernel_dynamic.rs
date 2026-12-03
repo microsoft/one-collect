@@ -160,6 +160,7 @@ pub struct KernelDynamicSymbols {
     uncertain_ranges: HashSet<(u64, u64)>,
     range_index: OnceCell<KernelDynamicRangeIndex>,
     stats: KernelDynamicSymbolStats,
+    invalid_snapshot_count: u64,
 }
 
 pub(crate) struct KernelDynamicRangeIndex {
@@ -263,6 +264,7 @@ impl KernelDynamicSymbols {
         self.snapshot_observations.clear();
         self.range_index.take();
         self.stats = KernelDynamicSymbolStats::default();
+        self.stats.invalid = self.invalid_snapshot_count;
     }
 
     pub(crate) fn stats_mut(&mut self) -> &mut KernelDynamicSymbolStats { &mut self.stats }
@@ -472,6 +474,7 @@ impl KernelDynamicSymbols {
         tag_is_known: bool) {
         if !Self::valid_extent(address, len) {
             self.stats.invalid += 1;
+            self.invalid_snapshot_count += 1;
             return;
         }
 
@@ -578,11 +581,17 @@ impl KernelDynamicSymbols {
                         symbol.observed_load_bound.map_or(true, |bound| bound <= snapshot.time)
                     }
             });
+            let tied_unload = self.symbols.iter().any(|symbol| {
+                matches_snapshot(symbol) &&
+                    symbol.observed_unload_time == Some(snapshot.time)
+            });
             let conflicts: Vec<usize> = self.symbols.iter().enumerate()
                 .filter(|(_, symbol)| {
                     symbol.overlaps(snapshot.start, end_exclusive) &&
                         symbol.is_live_at(snapshot.time) &&
-                        !matches_snapshot(symbol)
+                        !matches_snapshot(symbol) &&
+                        !(tied_unload && symbol.load_observed &&
+                          symbol.load_time == snapshot.time)
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -694,6 +703,28 @@ impl KernelDynamicSymbols {
                 continue;
             }
 
+            let snapshot_name_id = if !snapshot.name_is_exact &&
+                snapshot.kind == KernelDynamicSymbolKind::Bpf && snapshot.tag_is_known {
+                let mut names = HashSet::new();
+                for symbol in &self.symbols {
+                    if symbol.start == snapshot.start &&
+                        symbol.len == snapshot.len &&
+                        symbol.kind == snapshot.kind &&
+                        symbol.observed_unload_time == Some(snapshot.time) &&
+                        !unknown_bpf_name(symbol.name_id) &&
+                        same_bpf_tag(symbol.name_id, snapshot.name_id) {
+                        names.insert(symbol.name_id);
+                    }
+                }
+                if names.len() == 1 {
+                    *names.iter().next().unwrap()
+                } else {
+                    snapshot.name_id
+                }
+            } else {
+                snapshot.name_id
+            };
+
             if unload_time.is_none() {
                 if self.open.contains_key(&snapshot.start) {
                     continue;
@@ -707,7 +738,7 @@ impl KernelDynamicSymbols {
                 KernelDynamicSymbol {
                     start: snapshot.start,
                     len: snapshot.len,
-                    name_id: snapshot.name_id,
+                    name_id: snapshot_name_id,
                     kind: snapshot.kind,
                     load_time,
                     unload_time,
@@ -728,7 +759,7 @@ impl KernelDynamicSymbols {
         self.symbols
             .iter()
             .filter(|symbol| symbol.contains(address) && symbol.is_live_at(time))
-            .max_by_key(|symbol| symbol.load_time)
+            .max_by_key(|symbol| (symbol.load_time, symbol.load_observed))
     }
 
     /// Whether `address` lies inside any recorded generation.
@@ -890,6 +921,17 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_invalid_snapshot_count() {
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.add_snapshot(SEC, X, 0, KernelDynamicSymbolKind::Bpf, 1);
+        assert_eq!(1, symbols.stats().invalid);
+
+        symbols.reset_for_replay();
+
+        assert_eq!(1, symbols.stats().invalid);
+    }
+
+    #[test]
     fn clip_end_stops_at_dynamic_code() {
         let bpf = KernelDynamicSymbolKind::Bpf;
         let mut symbols = KernelDynamicSymbols::new();
@@ -1035,6 +1077,34 @@ mod tests {
         assert_eq!(Some(2), names(&symbols, X, 2 * SEC));
         assert_eq!(Some(2), names(&symbols, X, 3 * SEC));
         assert_eq!(1, symbols.stats().implicit_unloads);
+    }
+
+    #[test]
+    fn tied_snapshot_does_not_retire_distinct_replacement() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.register(20, X, 64, bpf, 2);
+        symbols.add_snapshot(20, X, 64, bpf, 1);
+        symbols.apply_snapshots();
+
+        assert_eq!(Some(2), names(&symbols, X, 20));
+        assert_eq!(Some(2), names(&symbols, X, 21));
+        assert_eq!(None, symbols.symbols().iter()
+            .find(|symbol| symbol.name_id() == 2).unwrap().unload_time());
+    }
+
+    #[test]
+    fn tied_synthesized_snapshot_uses_recorded_generation_name() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.add_snapshot_with_name_certainty(20, X, 64, bpf, 2, false, true);
+        symbols.apply_snapshots_with(|actual, snapshot| actual == 1 && snapshot == 2, |_| false);
+
+        assert_eq!(Some(1), names(&symbols, X, 20));
     }
 
     #[test]
@@ -1292,7 +1362,7 @@ mod tests {
         symbols.apply_snapshots_with(|_, _| true, |_| false);
 
         assert_eq!(Some(1), names(&symbols, X, 19));
-        assert_eq!(Some(2), names(&symbols, X, 20));
+        assert_eq!(Some(1), names(&symbols, X, 20));
         assert_eq!(None, names(&symbols, X, 21));
     }
 
