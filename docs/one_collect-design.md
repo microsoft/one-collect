@@ -264,6 +264,37 @@ let mut exporter = exporter.borrow_mut();
 exporter.capture_and_resolve_symbols();
 ```
 
+##### Mapping Lifetimes and Kernel Dynamic Symbols (Linux)
+
+Process mappings are time-scoped. A mapping is live from its load time until either a matching unload or the end of the trace. Samples resolve against the mappings that were live at the sample's timestamp, not against the final state of the process.
+
+This matters for kernel dynamic code such as BPF JIT programs and trampolines. Their addresses are reused as programs load and unload. To track them, the Linux exporter:
+
+- Opens system-wide `PERF_RECORD_KSYMBOL` descriptors before sampling starts. These record every BPF load and unload on the host, regardless of PID or CPU sampling filters. Records timestamped before coverage begins are ignored.
+- Enumerates already-loaded BPF programs at startup. This is best effort, needs sufficient privileges, and is reconciled with the KSYMBOL stream.
+- Keeps every load/unload generation in `KernelDynamicSymbols` (`helpers/exporting/kernel_dynamic.rs`). The final `/proc/kallsyms` names are used only for addresses outside every tracked generation.
+- Attributes a generation to a process only when one of that process's sampled kernel frames falls inside it. Each such generation becomes a separate kernel mapping in that process. If the program unloaded during the trace, the mapping also gets an unload.
+
+**Mapping identity and replay.** An unload retires the inclusive address range of one mapping ID in one process, starting at its timestamp. Retiring a mapping can reveal an older overlapping mapping again.
+
+When several replay steps share a timestamp, they are ordered as follows:
+
+1. Process create comes first.
+2. Unloads of previously loaded mappings come before loads and samples.
+3. A mapping loaded and unloaded at the same timestamp replays its load before its own unload.
+4. Process exit comes last.
+
+Among overlapping live mappings, the most recently replayed load takes precedence. Equal-time loads are ordered so that this precedence matches the exporter's own lookup.
+
+**NetTrace.** Unloads are written as the `Universal.System` event `ProcessMappingUnload` (stable ID 6). The payload holds three varints: mapping ID, start address, and inclusive end address. Readers that understand this event, such as newer TraceEvent/PerfView, resolve samples by time. Older readers ignore the unknown event and keep their previous behavior.
+
+**Loss handling.** Attribution prefers unknown frames over stale or wrong names:
+
+- **Lifecycle records lost.** If ring loss can include lifecycle records, or a KSYMBOL record is malformed, dynamic lifetimes are discarded and final kernel symbols are not attributed. Terminal loss is detected through `PERF_FORMAT_LOST`, where available.
+- **No lifecycle coverage.** If KSYMBOL descriptors could not be opened, only `[bpf]` names are withheld.
+- **Older kernels.** Kernels without `PERF_FORMAT_LOST` warn and remain best effort.
+- **CPU hotplug.** CPUs brought online after startup are not covered.
+
 #### Helpers System (`helpers` module)
 
 Helpers are the way to layer non-platform-level functionality on top of platform functionality.
