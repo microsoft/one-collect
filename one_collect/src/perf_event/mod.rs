@@ -228,6 +228,12 @@ pub trait PerfDataSource {
     #[doc(hidden)]
     fn has_system_wide_ksymbols(&self) -> bool { false }
 
+    #[doc(hidden)]
+    fn ksymbol_coverage_start(&self) -> Option<u64> { None }
+
+    #[doc(hidden)]
+    fn ksymbol_losses(&self) -> IOResult<Option<bool>> { Ok(None) }
+
     fn add_event(
         &mut self,
         event: &Event) -> IOResult<()>;
@@ -704,6 +710,14 @@ impl PerfSession {
 
     pub(crate) fn has_system_wide_ksymbols(&self) -> bool {
         self.source.has_system_wide_ksymbols()
+    }
+
+    pub(crate) fn ksymbol_coverage_start(&self) -> Option<u64> {
+        self.source.ksymbol_coverage_start()
+    }
+
+    pub(crate) fn ksymbol_losses(&self) -> IOResult<Option<bool>> {
+        self.source.ksymbol_losses()
     }
 
     fn open_bpf_map_with_retry(

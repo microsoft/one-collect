@@ -148,6 +148,24 @@ struct SnapshotSymbol {
     tag_is_known: bool,
 }
 
+#[derive(Clone)]
+struct SnapshotBaseline {
+    symbols: Vec<KernelDynamicSymbol>,
+    open: HashMap<u64, usize>,
+    stats: KernelDynamicSymbolStats,
+    invalid_snapshot_count: u64,
+}
+
+#[derive(Clone, Copy)]
+struct LifecycleRecord {
+    time: u64,
+    address: u64,
+    len: u64,
+    kind: KernelDynamicSymbolKind,
+    name_id: usize,
+    unregister: bool,
+}
+
 /// Time-scoped store of kernel dynamic symbols.
 #[derive(Default)]
 pub struct KernelDynamicSymbols {
@@ -157,6 +175,9 @@ pub struct KernelDynamicSymbols {
     snapshot_history: Vec<SnapshotSymbol>,
     /* Preserve point observations if an inferred lifetime is later discarded. */
     snapshot_observations: Vec<(usize, u64)>,
+    snapshot_baseline: Option<SnapshotBaseline>,
+    records_since_snapshot: Vec<LifecycleRecord>,
+    snapshot_records_pending: bool,
     uncertain_ranges: HashSet<(u64, u64)>,
     range_index: OnceCell<KernelDynamicRangeIndex>,
     stats: KernelDynamicSymbolStats,
@@ -252,6 +273,9 @@ impl KernelDynamicSymbols {
         self.snapshots.clear();
         self.snapshot_history.clear();
         self.snapshot_observations.clear();
+        self.snapshot_baseline = None;
+        self.records_since_snapshot.clear();
+        self.snapshot_records_pending = false;
         self.open.clear();
         self.uncertain_ranges.clear();
         self.range_index.take();
@@ -262,6 +286,9 @@ impl KernelDynamicSymbols {
         self.open.clear();
         self.snapshots.clone_from(&self.snapshot_history);
         self.snapshot_observations.clear();
+        self.snapshot_baseline = None;
+        self.records_since_snapshot.clear();
+        self.snapshot_records_pending = false;
         self.range_index.take();
         self.stats = KernelDynamicSymbolStats::default();
         self.stats.invalid = self.invalid_snapshot_count;
@@ -301,6 +328,12 @@ impl KernelDynamicSymbols {
         len: u64,
         kind: KernelDynamicSymbolKind,
         name_id: usize) {
+        if self.snapshot_baseline.is_some() {
+            self.records_since_snapshot.push(LifecycleRecord {
+                time, address, len, kind, name_id, unregister: false,
+            });
+            self.snapshot_records_pending = true;
+        }
         if !Self::valid_extent(address, len) {
             self.stats.invalid += 1;
             return;
@@ -311,6 +344,7 @@ impl KernelDynamicSymbols {
 
             if existing.load_time == time &&
                existing.len == len &&
+               existing.kind == kind &&
                existing.name_id == name_id {
                 self.stats.duplicates += 1;
                 return;
@@ -366,6 +400,12 @@ impl KernelDynamicSymbols {
         len: u64,
         kind: KernelDynamicSymbolKind,
         name_id: usize) {
+        if self.snapshot_baseline.is_some() {
+            self.records_since_snapshot.push(LifecycleRecord {
+                time, address, len, kind, name_id, unregister: true,
+            });
+            self.snapshot_records_pending = true;
+        }
         if !Self::valid_extent(address, len) {
             self.stats.invalid += 1;
             return;
@@ -402,6 +442,7 @@ impl KernelDynamicSymbols {
             if symbol.start == address &&
                symbol.unload_time == Some(time) &&
                symbol.len == len &&
+               symbol.kind == kind &&
                symbol.name_id == name_id {
                 self.stats.duplicates += 1;
                 return;
@@ -498,6 +539,8 @@ impl KernelDynamicSymbols {
     /// is ignored. Conflicting snapshot-only generations leave an unknown
     /// gap after the last observation when the transition was not recorded.
     /// A synthesized BPF name cannot disprove a matching extent and tag.
+    /// Later calls reconcile all snapshots in timestamp order, including
+    /// older observations and lifecycle records added after a previous call.
     pub fn apply_snapshots(&mut self) {
         self.apply_snapshots_with(|_, _| false, |_| false);
     }
@@ -506,10 +549,40 @@ impl KernelDynamicSymbols {
         &mut self,
         same_bpf_tag: impl Fn(usize, usize) -> bool,
         unknown_bpf_name: impl Fn(usize) -> bool) {
-        let mut snapshots = std::mem::take(&mut self.snapshots);
-        if !snapshots.is_empty() {
-            self.range_index.take();
+        if self.snapshots.is_empty() && !self.snapshot_records_pending {
+            return;
         }
+        /*
+         * New snapshots may precede already reconciled ones, and lifecycle
+         * records can change their bounds even with no new snapshots.
+         * Rebuild from lifecycle-only state and reconcile in timestamp order.
+         */
+        if let Some(baseline) = self.snapshot_baseline.take() {
+            self.symbols.clone_from(&baseline.symbols);
+            self.open.clone_from(&baseline.open);
+            self.stats = baseline.stats.clone();
+            self.stats.invalid += self.invalid_snapshot_count - baseline.invalid_snapshot_count;
+            self.snapshot_observations.clear();
+            for record in self.records_since_snapshot.clone() {
+                if record.unregister {
+                    self.unregister(record.time, record.address, record.len, record.kind, record.name_id);
+                } else {
+                    self.register(record.time, record.address, record.len, record.kind, record.name_id);
+                }
+            }
+            self.snapshot_baseline = Some(baseline);
+            self.snapshots.clone_from(&self.snapshot_history);
+        } else {
+            self.snapshot_baseline = Some(SnapshotBaseline {
+                symbols: self.symbols.clone(),
+                open: self.open.clone(),
+                stats: self.stats.clone(),
+                invalid_snapshot_count: self.invalid_snapshot_count,
+            });
+        }
+        self.snapshot_records_pending = false;
+        let mut snapshots = std::mem::take(&mut self.snapshots);
+        self.range_index.take();
         snapshots.sort_by_key(|snapshot| snapshot.time);
 
         for snapshot in snapshots {
@@ -921,6 +994,43 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_lifecycle_records_require_matching_kind() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let out_of_line = KernelDynamicSymbolKind::OutOfLine;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.register(10, X, 64, out_of_line, 1);
+
+        assert_eq!(out_of_line, symbols.find(X, 10).unwrap().kind());
+        assert_eq!(2, symbols.stats().registers);
+        assert_eq!(0, symbols.stats().duplicates);
+        symbols.unregister(20, X, 64, bpf, 1);
+        assert_eq!(1, symbols.stats().mismatched_unregisters);
+        assert_eq!(1, symbols.stats().unmatched_unregisters);
+        assert_eq!(0, symbols.stats().duplicates);
+        assert!(symbols.symbols().iter().any(|symbol| symbol.kind() == bpf &&
+            symbol.observed_unload_time == Some(20)));
+        symbols.unregister(20, X, 64, bpf, 1);
+        assert_eq!(1, symbols.stats().duplicates);
+    }
+
+    #[test]
+    fn historical_unregister_duplicate_requires_matching_kind() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let out_of_line = KernelDynamicSymbolKind::OutOfLine;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, out_of_line, 1);
+
+        assert_eq!(2, symbols.stats().unmatched_unregisters);
+        assert_eq!(0, symbols.stats().duplicates);
+        assert!(symbols.symbols().iter().any(|symbol| symbol.kind() == out_of_line &&
+            symbol.observed_unload_time == Some(20)));
+        symbols.unregister(20, X, 64, out_of_line, 1);
+        assert_eq!(1, symbols.stats().duplicates);
+    }
+
+    #[test]
     fn replay_preserves_invalid_snapshot_count() {
         let mut symbols = KernelDynamicSymbols::new();
         symbols.add_snapshot(SEC, X, 0, KernelDynamicSymbolKind::Bpf, 1);
@@ -1302,6 +1412,152 @@ mod tests {
                 assert_eq!(Some(2), names(&symbols, X + offset, 31));
             }
         }
+    }
+
+    #[test]
+    fn incremental_older_snapshot_preserves_later_observation() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for (offset, len) in [(0, 64), (16, 32)] {
+            let mut symbols = KernelDynamicSymbols::new();
+            symbols.add_snapshot(30, X + offset, len, bpf, 2);
+            symbols.apply_snapshots();
+            symbols.add_snapshot(20, X, 64, bpf, 1);
+            symbols.apply_snapshots();
+
+            assert_eq!(Some(1), names(&symbols, X + offset, 20));
+            assert_eq!(None, names(&symbols, X + offset, 21));
+            assert_eq!(None, names(&symbols, X + offset, 29));
+            assert_eq!(Some(2), names(&symbols, X + offset, 30));
+            assert_eq!(Some(2), names(&symbols, X + offset, 31));
+        }
+    }
+
+    #[test]
+    fn incremental_snapshot_replay_preserves_later_records_and_invalid_counts() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.add_snapshot(30, X, 64, bpf, 2);
+        symbols.apply_snapshots();
+        symbols.register(35, X, 64, bpf, 3);
+        symbols.register(36, X, 0, bpf, 4);
+        symbols.unregister(40, X, 64, bpf, 3);
+        symbols.add_snapshot(10, X, 0, bpf, 4);
+        symbols.add_snapshot(20, X, 64, bpf, 1);
+        symbols.apply_snapshots();
+
+        assert_eq!(Some(1), names(&symbols, X, 20));
+        assert_eq!(None, names(&symbols, X, 21));
+        assert_eq!(Some(2), names(&symbols, X, 30));
+        assert_eq!(Some(2), names(&symbols, X, 34));
+        assert_eq!(Some(3), names(&symbols, X, 35));
+        assert_eq!(None, names(&symbols, X, 40));
+        assert_eq!(2, symbols.stats().invalid);
+        assert_eq!(1, symbols.stats().registers);
+        assert_eq!(1, symbols.stats().unregisters);
+    }
+
+    #[test]
+    fn post_snapshot_records_reconcile_without_new_valid_snapshots() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        for observed_register in [false, true] {
+            for invalid_snapshot in [false, true] {
+                let mut ordered = KernelDynamicSymbols::new();
+                let mut incremental = KernelDynamicSymbols::new();
+                ordered.add_snapshot(20, X, 64, bpf, 1);
+                incremental.add_snapshot(20, X, 64, bpf, 1);
+                incremental.apply_snapshots();
+                incremental.range_index();
+
+                for symbols in [&mut ordered, &mut incremental] {
+                    if observed_register {
+                        symbols.register(10, X, 64, bpf, 2);
+                    }
+                    symbols.unregister(40, X, 64, bpf, 2);
+                    if invalid_snapshot {
+                        symbols.add_snapshot(25, X, 0, bpf, 3);
+                    }
+                }
+                ordered.apply_snapshots();
+                incremental.range_index();
+                incremental.apply_snapshots();
+
+                for time in [0, 10, 19, 20, 21, 39, 40] {
+                    assert_eq!(names(&ordered, X, time), names(&incremental, X, time),
+                        "registered={observed_register}, invalid={invalid_snapshot}, time={time}");
+                }
+                assert_eq!(ordered.symbols(), incremental.symbols());
+                assert_eq!(ordered.stats(), incremental.stats());
+                assert_eq!(ordered.open_contains(X), incremental.open_contains(X));
+                assert_eq!(ordered.range_index().open_contains(X),
+                    incremental.range_index().open_contains(X));
+
+                let symbols = incremental.symbols().to_vec();
+                let stats = incremental.stats().clone();
+                incremental.apply_snapshots();
+                assert_eq!(symbols, incremental.symbols());
+                assert_eq!(&stats, incremental.stats());
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_reconciliation_retains_records_and_invalid_snapshot_count() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut incremental = KernelDynamicSymbols::new();
+        incremental.add_snapshot(20, X, 64, bpf, 1);
+        incremental.apply_snapshots();
+        incremental.unregister(40, X, 64, bpf, 2);
+        incremental.apply_snapshots();
+        incremental.add_snapshot(25, X, 0, bpf, 9);
+        incremental.apply_snapshots();
+        assert_eq!(1, incremental.stats().invalid);
+        incremental.register(50, X, 64, bpf, 3);
+        incremental.apply_snapshots();
+        incremental.unregister(60, X, 64, bpf, 3);
+        incremental.apply_snapshots();
+        incremental.add_snapshot(45, X, 64, bpf, 4);
+        incremental.apply_snapshots();
+
+        let mut ordered = KernelDynamicSymbols::new();
+        ordered.unregister(40, X, 64, bpf, 2);
+        ordered.register(50, X, 64, bpf, 3);
+        ordered.unregister(60, X, 64, bpf, 3);
+        ordered.add_snapshot(20, X, 64, bpf, 1);
+        ordered.add_snapshot(25, X, 0, bpf, 9);
+        ordered.add_snapshot(45, X, 64, bpf, 4);
+        ordered.apply_snapshots();
+
+        assert_eq!(ordered.symbols(), incremental.symbols());
+        assert_eq!(ordered.stats(), incremental.stats());
+        for time in [19, 20, 21, 39, 40, 45, 50, 59, 60] {
+            assert_eq!(names(&ordered, X, time), names(&incremental, X, time), "time={time}");
+        }
+    }
+
+    #[test]
+    fn older_incremental_snapshot_matches_ordered_reconciliation_with_unregister() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut ordered = KernelDynamicSymbols::new();
+        let mut incremental = KernelDynamicSymbols::new();
+        for symbols in [&mut ordered, &mut incremental] {
+            symbols.unregister(40, X + 16, 32, bpf, 2);
+        }
+        ordered.add_snapshot(20, X, 64, bpf, 1);
+        ordered.add_snapshot(30, X + 16, 32, bpf, 2);
+        ordered.apply_snapshots();
+        incremental.add_snapshot(30, X + 16, 32, bpf, 2);
+        incremental.apply_snapshots();
+        incremental.add_snapshot(20, X, 64, bpf, 1);
+        incremental.apply_snapshots();
+
+        for address in [X, X + 16, X + 63] {
+            for time in [19, 20, 21, 29, 30, 39, 40] {
+                assert_eq!(names(&ordered, address, time), names(&incremental, address, time),
+                    "address {address:#x}, time {time}");
+            }
+        }
+        assert_eq!(Some(1), names(&incremental, X + 16, 20));
+        assert_eq!(Some(2), names(&incremental, X + 16, 30));
     }
 
     #[test]

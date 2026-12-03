@@ -152,6 +152,21 @@ pub(crate) fn ksymbol_records_supported() -> bool {
          before trace finalization will be unknown")
 }
 
+pub(crate) fn perf_format_lost_supported() -> bool {
+    let attr = perf_event_attr {
+        size: PERF_ATTR_SIZE_VER4,
+        event_type: PERF_TYPE_SOFTWARE,
+        config: PERF_COUNT_SW_DUMMY,
+        flags: FLAG_DISABLED,
+        read_format: abi::PERF_FORMAT_LOST,
+        .. Default::default()
+    };
+
+    dummy_attr_supported(
+        &attr,
+        "PERF_FORMAT_LOST unsupported; terminal kernel symbol losses cannot be checked")
+}
+
 fn dummy_attr_supported(
     attr: &perf_event_attr,
     unsupported_warning: &str) -> bool {
@@ -552,6 +567,12 @@ impl RingBufBuilder<Kernel> {
         }
     }
 
+    pub(crate) fn with_lost_count(&self) -> Self {
+        let mut attributes = self.attributes;
+        attributes.read_format |= abi::PERF_FORMAT_LOST;
+        Self { attributes, _type: self._type }
+    }
+
     pub fn with_task_records(&self) -> Self {        let mut attributes = self.attributes;
 
         attributes.flags |= FLAG_TASK;
@@ -580,6 +601,7 @@ impl RingBufBuilder<Kernel> {
     pub(crate) fn build_without_ksymbol_records(&self) -> CommonRingBuf {
         let mut attributes = self.attributes;
         attributes.flags &= !FLAG_KSYMBOL;
+        attributes.read_format &= !abi::PERF_FORMAT_LOST;
         CommonRingBuf::new(attributes)
     }
 
@@ -609,6 +631,7 @@ impl RingBufBuilder<Kernel> {
 struct read_format {
     value: u64,
     id: u64,
+    lost: u64,
 }
 
 pub(crate) struct CommonRingBuf {
@@ -945,29 +968,41 @@ impl CpuRingBuf {
     }
 
     fn read_id(&self) -> IOResult<u64> {
+        Ok(self.read_counts()?.id)
+    }
+
+    fn read_counts(&self) -> IOResult<read_format> {
         match &self.fd {
             Some(fd) => {
-                let mut id = read_format::default();
+                let mut counts = read_format::default();
+                let size = if self.attributes.has_read_format(abi::PERF_FORMAT_LOST) {
+                    24
+                } else {
+                    16
+                };
 
                 unsafe {
                     let result = read(
                         *fd,
-                        &mut id as *mut read_format as *mut c_void,
-                        16);
+                        &mut counts as *mut read_format as *mut c_void,
+                        size);
 
                     if result == -1 {
                         let err = IOError::last_os_error();
-                        warn!("read_id failed: cpu={}, fd={}, error={}", self.cpu, fd, err);
+                        warn!("perf counter read failed: cpu={}, fd={}, error={}", self.cpu, fd, err);
                         return Err(err);
+                    }
+                    if result as usize != size {
+                        return Err(io_error("Incomplete perf event counter read."));
                     }
                 }
 
-                trace!("read_id succeeded: cpu={}, id={}", self.cpu, id.id);
-                Ok(id.id)
+                trace!("perf counter read succeeded: cpu={}, id={}", self.cpu, counts.id);
+                Ok(counts)
             },
 
             None => {
-                warn!("read_id failed: ring buffer not open, cpu={}", self.cpu);
+                warn!("perf counter read failed: ring buffer not open, cpu={}", self.cpu);
                 Err(io_error("Ring buffer is not open."))
             }
         }

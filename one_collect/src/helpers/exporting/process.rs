@@ -982,6 +982,7 @@ impl ExportProcess {
         /* We will add dynamic mappings at a page boundary */
         let mut dyn_mappings: Vec<ExportMapping> = Vec::new();
         let mut fallback_symbols = Vec::new();
+        let mut fallback_symbol_times = HashMap::new();
         let page_mask = self.system_page_mask();
         let page_size = self.system_page_size();
 
@@ -1009,6 +1010,12 @@ impl ExportProcess {
                             symbol.end() <= mapping.end() &&
                             mapping.time() <= time
                     }) {
+                        if !self.mapping_unloads.is_empty() {
+                            let key = (mapping.id(), symbol.name_id(), symbol.start(), symbol.end());
+                            fallback_symbol_times.entry(key)
+                                .and_modify(|first: &mut u64| *first = (*first).min(time))
+                                .or_insert(time);
+                        }
                         mapping.add_symbol(symbol);
                         continue;
                     }
@@ -1037,6 +1044,12 @@ impl ExportProcess {
                             *mapping.end_mut() = new_end;
 
                             if let Some(symbol) = Self::clip_symbol_to_mapping(&symbol, mapping) {
+                                if !self.mapping_unloads.is_empty() {
+                                    let key = (mapping.id(), symbol.name_id(), symbol.start(), symbol.end());
+                                    fallback_symbol_times.entry(key)
+                                        .and_modify(|first: &mut u64| *first = (*first).min(time))
+                                        .or_insert(time);
+                                }
                                 mapping.add_symbol(symbol);
                             }
 
@@ -1060,6 +1073,12 @@ impl ExportProcess {
                             UnwindType::Prolog);
 
                         if let Some(symbol) = Self::clip_symbol_to_mapping(&symbol, &mapping) {
+                            if !self.mapping_unloads.is_empty() {
+                                let key = (mapping.id(), symbol.name_id(), symbol.start(), symbol.end());
+                                fallback_symbol_times.entry(key)
+                                    .and_modify(|first: &mut u64| *first = (*first).min(time))
+                                    .or_insert(time);
+                            }
                             mapping.add_symbol(symbol);
                         }
 
@@ -1071,19 +1090,63 @@ impl ExportProcess {
 
         // Later fallback overlays must retain earlier fallback symbols they cover.
         if !fallback_symbols.is_empty() {
-            for mapping in &mut dyn_mappings {
-                let mut existing: std::collections::HashSet<_> = mapping.symbols().iter()
-                    .map(|symbol| (symbol.name_id(), symbol.start(), symbol.end()))
-                    .collect();
-                for (time, symbol) in &fallback_symbols {
-                    if *time <= mapping.time() {
-                        if let Some(clipped) = Self::clip_symbol_to_mapping(symbol, mapping) {
-                            if existing.insert((clipped.name_id(), clipped.start(), clipped.end())) {
-                                mapping.add_symbol(clipped);
+            // Process each time group before later overlays so inherited names
+            // keep their prior mapping's precedence as well as their load time.
+            let mut order: Vec<_> = (0..dyn_mappings.len()).collect();
+            order.sort_by_key(|&index| dyn_mappings[index].time());
+            let mut earlier_mappings: Vec<ExportMapping> = Vec::new();
+            let mut first = 0;
+            while first < order.len() {
+                let mapping_time = dyn_mappings[order[first]].time();
+                let mut end = first + 1;
+                while end < order.len() && dyn_mappings[order[end]].time() == mapping_time {
+                    end += 1;
+                }
+                for &index in &order[first..end] {
+                    let mapping = &mut dyn_mappings[index];
+                    let mut existing: std::collections::HashSet<_> = mapping.symbols().iter()
+                        .map(|symbol| (symbol.name_id(), symbol.start(), symbol.end()))
+                        .collect();
+                    for earlier in &earlier_mappings {
+                        for symbol in earlier.symbols() {
+                            let key = (earlier.id(), symbol.name_id(), symbol.start(), symbol.end());
+                            let Some(&symbol_time) = fallback_symbol_times.get(&key) else { continue };
+                            if symbol_time > mapping_time {
+                                continue;
+                            }
+                            if let Some(clipped) = Self::clip_symbol_to_mapping(symbol, mapping) {
+                                let key = (mapping.id(), clipped.name_id(), clipped.start(), clipped.end());
+                                fallback_symbol_times.entry(key)
+                                    .and_modify(|first: &mut u64| *first = (*first).min(symbol_time))
+                                    .or_insert(symbol_time);
+                                if existing.insert((clipped.name_id(), clipped.start(), clipped.end())) {
+                                    mapping.add_symbol(clipped);
+                                }
+                            }
+                        }
+                    }
+                    for (time, symbol) in &fallback_symbols {
+                        if *time <= mapping_time {
+                            if let Some(clipped) = Self::clip_symbol_to_mapping(symbol, mapping) {
+                                let key = (mapping.id(), clipped.name_id(), clipped.start(), clipped.end());
+                                fallback_symbol_times.entry(key)
+                                    .and_modify(|first: &mut u64| *first = (*first).min(*time))
+                                    .or_insert(*time);
+                                if existing.insert((clipped.name_id(), clipped.start(), clipped.end())) {
+                                    mapping.add_symbol(clipped);
+                                }
                             }
                         }
                     }
                 }
+                let mut completed: Vec<_> = order[first..end].iter()
+                    .map(|&index| dyn_mappings[index].clone()).collect();
+                completed.sort_by_key(|mapping| (
+                    mapping.end() - mapping.start(),
+                    std::cmp::Reverse(mapping.id())));
+                completed.append(&mut earlier_mappings);
+                earlier_mappings = completed;
+                first = end;
             }
         }
 
@@ -1441,16 +1504,20 @@ mod tests {
     #[test]
     fn fallback_symbol_is_clipped_to_its_mapping_gap() {
         let mut process = ExportProcess::new(1);
-        process.add_mapping(new_mapping(5, 0x2800, 0x2fff, 7));
-        process.add_mapping_unload(ExportMappingUnload::new(20, 7, 0x2800, 0x2fff));
+        let page = process.system_page_size();
+        let start = 2 * page;
+        let mid = start + page / 2;
+        let end = start + page - 1;
+        process.add_mapping(new_mapping(5, mid, end, 7));
+        process.add_mapping_unload(ExportMappingUnload::new(20, 7, mid, end));
         process.dyn_symbols.push(ExportTimeSymbol::new(
-            5, ExportSymbol::new(1, 0x2000, 0x2fff)));
+            5, ExportSymbol::new(1, start, end)));
 
         process.add_dynamic_symbol_mappings(&mut 0);
 
-        let mapping = process.find_mapping(0x2000, Some(5)).unwrap();
-        assert_eq!((0x2000, 0x27ff), (mapping.start(), mapping.end()));
-        assert_eq!((0x2000, 0x27ff),
+        let mapping = process.find_mapping(start, Some(5)).unwrap();
+        assert_eq!((start, mid - 1), (mapping.start(), mapping.end()));
+        assert_eq!((start, mid - 1),
             (mapping.symbols()[0].start(), mapping.symbols()[0].end()));
     }
 
@@ -1458,21 +1525,128 @@ mod tests {
     #[test]
     fn later_fallback_mapping_inherits_clipped_earlier_symbol() {
         let mut process = ExportProcess::new(1);
-        process.add_mapping(new_mapping(1, 0x2000, 0x27ff, 7));
-        process.add_mapping(new_mapping(1, 0x3000, 0x37ff, 8));
-        process.add_mapping_unload(ExportMappingUnload::new(5, 7, 0x2000, 0x27ff));
-        process.add_mapping_unload(ExportMappingUnload::new(5, 8, 0x3000, 0x37ff));
+        let page = process.system_page_size();
+        let first = 2 * page;
+        let second = 3 * page;
+        process.add_mapping(new_mapping(1, first, first + page / 2 - 1, 7));
+        process.add_mapping(new_mapping(1, second, second + page / 2 - 1, 8));
+        process.add_mapping_unload(ExportMappingUnload::new(5, 7, first, first + page / 2 - 1));
+        process.add_mapping_unload(ExportMappingUnload::new(5, 8, second, second + page / 2 - 1));
         process.dyn_symbols.push(ExportTimeSymbol::new(
-            2, ExportSymbol::new(1, 0x2f00, 0x3fff)));
+            2, ExportSymbol::new(1, second - page / 16, second + page - 1)));
         process.dyn_symbols.push(ExportTimeSymbol::new(
-            10, ExportSymbol::new(2, 0x3000, 0x3fff)));
+            10, ExportSymbol::new(2, second, second + page - 1)));
 
         process.add_dynamic_symbol_mappings(&mut 0);
 
-        let mapping = process.find_mapping(0x3000, Some(10)).unwrap();
+        let mapping = process.find_mapping(second, Some(10)).unwrap();
         assert!(mapping.symbols().iter().any(|symbol| {
-            symbol.name_id() == 1 && symbol.start() == 0x3000 && symbol.end() == 0x3fff
+            symbol.name_id() == 1 && symbol.start() == second && symbol.end() == second + page - 1
         }));
+    }
+
+    #[test]
+    fn fallback_overlay_preserves_previously_visible_symbol_over_old_tail() {
+        let mut process = ExportProcess::new(1);
+        let page = process.system_page_size();
+        process.add_mapping(new_mapping(0, page, 2 * page - 1, 7));
+        process.add_mapping_unload(ExportMappingUnload::new(5, 7, page, 2 * page - 1));
+        process.add_mapping(new_mapping(0, 2 * page, 3 * page - 1, 8));
+        process.add_mapping_unload(ExportMappingUnload::new(9, 8, 2 * page, 3 * page - 1));
+        process.add_dynamic_symbol(time_symbol(2, 1, page - 100, page + 50));
+        process.add_dynamic_symbol(time_symbol(6, 2, page + 10, page + 30));
+        process.add_dynamic_symbol(time_symbol(10, 3, page + 100, 2 * page + 10));
+        process.add_dynamic_symbol_mappings(&mut 0);
+
+        for time in [6, 10] {
+            let ip = page + 20;
+            let mapping = process.find_mapping(ip, Some(time)).unwrap();
+            let symbol = mapping.symbols().iter()
+                .find(|symbol| symbol.start() <= ip && ip <= symbol.end()).unwrap();
+            assert_eq!(2, symbol.name_id(), "time {time}");
+        }
+        let mapping = process.find_mapping(page + 40, Some(10)).unwrap();
+        let symbol = mapping.symbols().iter()
+            .find(|symbol| symbol.start() <= page + 40 && page + 40 <= symbol.end()).unwrap();
+        assert_eq!(1, symbol.name_id());
+    }
+
+    #[test]
+    fn fallback_overlay_preserves_inherited_winner_across_multiple_overlays() {
+        let mut process = ExportProcess::new(1);
+        let page = process.system_page_size();
+        process.add_mapping(new_mapping(0, page, 2 * page - 1, 7));
+        process.add_mapping_unload(ExportMappingUnload::new(5, 7, page, 2 * page - 1));
+        process.add_mapping(new_mapping(0, 2 * page, 3 * page - 1, 8));
+        process.add_mapping_unload(ExportMappingUnload::new(7, 8, 2 * page, 3 * page - 1));
+        process.add_mapping(new_mapping(0, 3 * page, 4 * page - 1, 9));
+        process.add_mapping_unload(ExportMappingUnload::new(11, 9, 3 * page, 4 * page - 1));
+        process.add_dynamic_symbol(time_symbol(2, 1, page - 100, page + 50));
+        process.add_dynamic_symbol(time_symbol(6, 2, page + 10, page + 11));
+        process.add_dynamic_symbol(time_symbol(10, 3, page + 20, page + 30));
+        process.add_dynamic_symbol(time_symbol(8, 4, page + 80, 2 * page + 10));
+        process.add_dynamic_symbol(time_symbol(12, 5, page + 100, 3 * page + 10));
+        process.add_dynamic_symbol_mappings(&mut 0);
+
+        for time in [8, 12] {
+            let ip = page + 20;
+            let mapping = process.find_mapping(ip, Some(time)).unwrap();
+            let symbol = mapping.symbols().iter()
+                .find(|symbol| symbol.start() <= ip && ip <= symbol.end()).unwrap();
+            assert_eq!(1, symbol.name_id(), "time {time}");
+        }
+    }
+
+    #[test]
+    fn fallback_overlay_respects_equal_time_and_caller_mapping_winners() {
+        let mut process = ExportProcess::new(1);
+        let page = process.system_page_size();
+        process.add_mapping(new_mapping(0, page, 2 * page - 1, 10));
+        process.add_mapping_unload(ExportMappingUnload::new(1, 10, page, 2 * page - 1));
+        process.add_mapping(new_mapping(2, 2 * page, 3 * page - 1, 7));
+        process.add_mapping_unload(ExportMappingUnload::new(5, 7, 2 * page, 3 * page - 1));
+        process.add_mapping(new_mapping(0, 3 * page, 4 * page - 1, 8));
+        process.add_mapping_unload(ExportMappingUnload::new(11, 8, 3 * page, 4 * page - 1));
+        let mut caller = new_mapping(13, page + 20, page + 30, 9);
+        caller.add_symbol(ExportSymbol::new(6, page + 20, page + 30));
+        process.add_mapping(caller);
+        process.add_mapping_unload(ExportMappingUnload::new(16, 9, page + 20, page + 30));
+        process.add_dynamic_symbol(time_symbol(0, 7, page - 100, page + 30));
+        process.add_dynamic_symbol(time_symbol(2, 1, page + 10, page + 11));
+        process.add_dynamic_symbol(time_symbol(6, 2, page + 20, 2 * page + 10));
+        process.add_dynamic_symbol(time_symbol(1, 3, page + 31, page + 32));
+        process.add_dynamic_symbol(time_symbol(12, 4, page + 100, 3 * page + 10));
+        process.add_dynamic_symbol(time_symbol(1, 5, 2 * page + 20, 2 * page + 21));
+        process.add_dynamic_symbol_mappings(&mut 0);
+
+        let equal_time: Vec<_> = process.mappings().iter()
+            .filter(|mapping| mapping.time() == 1 && mapping.contains_ip(page + 20))
+            .collect();
+        assert_eq!(2, equal_time.len());
+        for (time, expected) in [(6, 7), (12, 7), (13, 6), (16, 7)] {
+            let ip = page + 20;
+            let mapping = process.find_mapping(ip, Some(time)).unwrap();
+            let symbol = mapping.symbols().iter()
+                .find(|symbol| symbol.start() <= ip && ip <= symbol.end()).unwrap();
+            assert_eq!(expected, symbol.name_id(), "time {time}");
+        }
+    }
+
+    #[test]
+    fn fallback_overlay_does_not_inherit_future_symbol_from_older_mapping() {
+        let mut process = ExportProcess::new(1);
+        let page = process.system_page_size();
+        process.add_mapping(new_mapping(0, 2 * page, 3 * page - 1, 8));
+        process.add_mapping_unload(ExportMappingUnload::new(9, 8, 2 * page, 3 * page - 1));
+        process.add_dynamic_symbol(time_symbol(2, 1, page + 10, page + 11));
+        process.add_dynamic_symbol(time_symbol(15, 2, page + 20, page + 21));
+        process.add_dynamic_symbol(time_symbol(10, 3, page + 100, 2 * page + 10));
+        process.add_dynamic_symbol_mappings(&mut 0);
+
+        let ip = page + 20;
+        let mapping = process.find_mapping(ip, Some(10)).unwrap();
+        assert_eq!(10, mapping.time());
+        assert!(!mapping.symbols().iter().any(|symbol| symbol.start() <= ip && ip <= symbol.end()));
     }
 
     #[cfg(target_os = "linux")]
@@ -2238,18 +2412,19 @@ mod tests {
     #[test]
     fn add_dynamic_symbol_mappings() {
         let mut proc = ExportProcess::new(1);
+        let page = proc.system_page_size();
 
         /* First page */
         proc.add_dynamic_symbol(time_symbol(0, 0, 0, 1024));
 
         /* Second page */
-        proc.add_dynamic_symbol(time_symbol(0, 1, 4096, 4097));
-        proc.add_dynamic_symbol(time_symbol(0, 2, 4098, 4099));
-        proc.add_dynamic_symbol(time_symbol(0, 3, 4100, 4101));
+        proc.add_dynamic_symbol(time_symbol(0, 1, page, page + 1));
+        proc.add_dynamic_symbol(time_symbol(0, 2, page + 2, page + 3));
+        proc.add_dynamic_symbol(time_symbol(0, 3, page + 4, page + 5));
 
         /* Third page */
-        proc.add_dynamic_symbol(time_symbol(0, 4, 8192, 8193));
-        proc.add_dynamic_symbol(time_symbol(0, 5, 8194, 8195));
+        proc.add_dynamic_symbol(time_symbol(0, 4, 2 * page, 2 * page + 1));
+        proc.add_dynamic_symbol(time_symbol(0, 5, 2 * page + 2, 2 * page + 3));
 
         let mut index = 0;
         proc.add_dynamic_symbol_mappings(&mut index);
@@ -2261,43 +2436,43 @@ mod tests {
         assert!(found.is_some());
         let found = found.unwrap();
         assert_eq!(0, found.start());
-        assert_eq!(4095, found.end());
+        assert_eq!(page - 1, found.end());
 
         assert_eq!(1, found.symbols().len());
 
         /* Second page */
-        let found = proc.find_mapping(4097, None);
+        let found = proc.find_mapping(page + 1, None);
         assert!(found.is_some());
         let found = found.unwrap();
-        assert_eq!(4096, found.start());
-        assert_eq!(8191, found.end());
+        assert_eq!(page, found.start());
+        assert_eq!(2 * page - 1, found.end());
 
-        let found = proc.find_mapping(4098, None);
+        let found = proc.find_mapping(page + 2, None);
         assert!(found.is_some());
         let found = found.unwrap();
-        assert_eq!(4096, found.start());
-        assert_eq!(8191, found.end());
+        assert_eq!(page, found.start());
+        assert_eq!(2 * page - 1, found.end());
 
-        let found = proc.find_mapping(4100, None);
+        let found = proc.find_mapping(page + 4, None);
         assert!(found.is_some());
         let found = found.unwrap();
-        assert_eq!(4096, found.start());
-        assert_eq!(8191, found.end());
+        assert_eq!(page, found.start());
+        assert_eq!(2 * page - 1, found.end());
 
         assert_eq!(3, found.symbols().len());
 
         /* Third page */
-        let found = proc.find_mapping(8192, None);
+        let found = proc.find_mapping(2 * page, None);
         assert!(found.is_some());
         let found = found.unwrap();
-        assert_eq!(8192, found.start());
-        assert_eq!(12287, found.end());
+        assert_eq!(2 * page, found.start());
+        assert_eq!(3 * page - 1, found.end());
 
-        let found = proc.find_mapping(8194, None);
+        let found = proc.find_mapping(2 * page + 2, None);
         assert!(found.is_some());
         let found = found.unwrap();
-        assert_eq!(8192, found.start());
-        assert_eq!(12287, found.end());
+        assert_eq!(2 * page, found.start());
+        assert_eq!(3 * page - 1, found.end());
 
         assert_eq!(2, found.symbols().len());
     }

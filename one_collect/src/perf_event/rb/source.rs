@@ -536,6 +536,7 @@ pub struct RingBufDataSource {
     ksymbol_buf_ids: HashSet<u64>,
     environment_fds: Vec<File>,
     system_wide_ksymbols: bool,
+    ksymbol_coverage_start: Option<u64>,
     pages: usize,
     enabled: bool,
     recording_started: bool,
@@ -576,6 +577,7 @@ impl RingBufDataSource {
             ksymbol_buf_ids: HashSet::new(),
             environment_fds: Vec::new(),
             system_wide_ksymbols: false,
+            ksymbol_coverage_start: None,
             pages,
             target_pids,
             target_cpus,
@@ -1052,10 +1054,18 @@ impl RingBufDataSource {
          * attributes, not just the separately allocated sideband IDs.
          */
         for ksymbols in [enabling, !enabling] {
-            for rb in self.ring_bufs.values() {
-                if rb.is_open() && (rb.attributes.flags & FLAG_KSYMBOL != 0) == ksymbols {
-                    control(rb)?;
-                }
+            self.control_ring_bufs_matching(ksymbols, &mut control)?;
+        }
+        Ok(())
+    }
+
+    fn control_ring_bufs_matching(
+        &self,
+        ksymbols: bool,
+        control: &mut impl FnMut(&CpuRingBuf) -> IOResult<()>) -> IOResult<()> {
+        for rb in self.ring_bufs.values() {
+            if rb.is_open() && (rb.attributes.flags & FLAG_KSYMBOL != 0) == ksymbols {
+                control(rb)?;
             }
         }
         Ok(())
@@ -1066,7 +1076,17 @@ impl RingBufDataSource {
 
         // An unsuccessful enable may already have enabled some descriptors.
         self.recording_started = true;
-        self.control_ring_bufs(true, |rb| rb.enable())?;
+        self.ksymbol_coverage_start = None;
+        self.control_ring_bufs_matching(true, &mut |rb| rb.enable())?;
+        if self.has_system_wide_ksymbols() {
+            let timestamp = perf_timestamp(&RingBufBuilder::common_attributes());
+            if timestamp != 0 {
+                self.ksymbol_coverage_start = Some(timestamp);
+            } else {
+                warn!("Unable to determine complete kernel symbol coverage start");
+            }
+        }
+        self.control_ring_bufs_matching(false, &mut |rb| rb.enable())?;
 
         self.enabled = true;
 
@@ -1313,6 +1333,34 @@ impl PerfDataSource for RingBufDataSource {
         self.system_wide_ksymbols &&
             (self.target_pids.as_ref().map_or(true, |pids| pids.is_empty()) ||
              !self.ksymbol_buf_ids.is_empty())
+    }
+
+    fn ksymbol_coverage_start(&self) -> Option<u64> {
+        self.ksymbol_coverage_start
+    }
+
+    fn ksymbol_losses(&self) -> IOResult<Option<bool>> {
+        let mut checked = false;
+        let mut unavailable = false;
+        let mut lost = false;
+        for rb in self.ring_bufs.values() {
+            if !rb.is_open() || rb.attributes.flags & FLAG_KSYMBOL == 0 {
+                continue;
+            }
+            if rb.attributes.has_read_format(abi::PERF_FORMAT_LOST) {
+                checked = true;
+                lost |= rb.read_counts()?.lost != 0;
+            } else {
+                unavailable = true;
+            }
+        }
+        Ok(if lost {
+            Some(true)
+        } else if checked && !unavailable {
+            Some(false)
+        } else {
+            None
+        })
     }
 
     fn create_bpf_files(
@@ -1691,7 +1739,7 @@ mod tests {
     use super::*;
 
     use std::cell::RefCell;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::{IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixStream as KsymbolUnixStream;
     use std::sync::Arc;
@@ -1852,6 +1900,42 @@ mod tests {
         assert!(ring_bufs.contains_key(&1));
         assert!(!ring_bufs.contains_key(&2));
         assert!(ksymbol_buf_ids.is_empty());
+    }
+
+    #[test]
+    fn ksymbol_loss_counters_detect_terminal_loss() {
+        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records()
+            .with_lost_count().build();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let (buf, mut peer) = test_open_buf(lifecycle.attributes.clone());
+        source.ring_bufs.insert(1, buf);
+
+        for (count, expected) in [(0u64, false), (2, true)] {
+            peer.write_all(&0u64.to_ne_bytes()).unwrap();
+            peer.write_all(&1u64.to_ne_bytes()).unwrap();
+            peer.write_all(&count.to_ne_bytes()).unwrap();
+            assert_eq!(Some(expected), source.ksymbol_losses().unwrap());
+        }
+
+        let without_counter = RingBufBuilder::for_kernel().with_ksymbol_records().build();
+        let (buf, _peer) = test_open_buf(without_counter.attributes.clone());
+        source.ring_bufs.insert(2, buf);
+        peer.write_all(&[0; 24]).unwrap();
+        assert_eq!(None, source.ksymbol_losses().unwrap());
+    }
+
+    #[test]
+    fn ksymbol_loss_counter_rejects_short_reads() {
+        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records()
+            .with_lost_count().build();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let (buf, mut peer) = test_open_buf(lifecycle.attributes.clone());
+        source.ring_bufs.insert(1, buf);
+        peer.write_all(&[0; 16]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(source.ksymbol_losses().is_err());
     }
 
     #[test]
