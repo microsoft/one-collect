@@ -1645,7 +1645,7 @@ impl ExportMachineOSHooks for ExportMachine {
         self.apply_pending_kernel_dynamic_symbols();
         if self.os.bpf_lifecycle_loss {
             warn!("Incomplete BPF lifecycle records; \
-                dynamic lifetimes and final kernel symbols will not be attributed");
+                dynamic lifetimes and symbols outside core kernel text will not be attributed");
             self.kernel_dynamic_symbols.discard_uncertain_lifetimes();
         } else {
             let strings = &self.strings;
@@ -1735,21 +1735,36 @@ impl ExportMachineOSHooks for ExportMachine {
 
         // Phase 2: Read kernel symbols once, keeping only those that match
         // a collected IP. This avoids re-reading /proc/kallsyms per-process.
+        let mut core_text_bounds: (Option<u64>, Option<u64>) = (None, None);
+        let mut core_text_bounds_valid = true;
         kernel_symbols.reset();
         let mut matched_symbols: Vec<CachedKernelSymbol> = Vec::new();
 
         while kernel_symbols.next() {
             let start = kernel_symbols.start();
             let mut end = kernel_symbols.end();
+            let name = kernel_symbols.name();
             let mut in_dynamic_range = false;
 
-            // Lost registrations can also make a final native kallsyms
-            // range cover an unobserved, now-unloaded dynamic image.
             if self.os.bpf_lifecycle_loss {
-                continue;
+                let bound = match name {
+                    "_stext" => Some(&mut core_text_bounds.0),
+                    "_etext" => Some(&mut core_text_bounds.1),
+                    _ => None,
+                };
+                if let Some(bound) = bound {
+                    if start == 0 || bound.is_some_and(|previous| previous != start) {
+                        core_text_bounds_valid = false;
+                    } else {
+                        *bound = Some(start);
+                    }
+                }
+                if name.starts_with('[') {
+                    continue;
+                }
             }
             if self.os.bpf_lifecycle_unavailable &&
-                kernel_symbols.name().starts_with("[bpf]") {
+                name.starts_with("[bpf]") {
                 continue;
             }
 
@@ -1785,13 +1800,35 @@ impl ExportMachineOSHooks for ExportMachine {
             let has_match = all_addrs[first] <= end;
 
             if has_match {
-                let name_id = self.strings.to_id(kernel_symbols.name());
+                let name_id = self.strings.to_id(name);
                 matched_symbols.push(CachedKernelSymbol {
                     start,
                     end,
                     name_id,
                     in_dynamic_range,
                 });
+            }
+        }
+
+        if self.os.bpf_lifecycle_loss {
+            match core_text_bounds {
+                (Some(start), Some(end)) if core_text_bounds_valid && start < end => {
+                    // A final kallsyms range can span lost dynamic code. Core
+                    // text cannot be reused by BPF or modules, so clip to it.
+                    matched_symbols.retain_mut(|symbol| {
+                        if symbol.start < start || symbol.start >= end {
+                            return false;
+                        }
+                        symbol.end = symbol.end.min(end - 1);
+                        let first = all_addrs.partition_point(|addr| *addr < symbol.start);
+                        first < all_addrs.len() && all_addrs[first] <= symbol.end
+                    });
+                },
+                _ => {
+                    warn!("Unable to determine core kernel text bounds; \
+                        kernel symbols will not be attributed");
+                    matched_symbols.clear();
+                },
             }
         }
         // matched_symbols is sorted by start (kallsyms is sorted).
@@ -3108,6 +3145,7 @@ mod tests {
     struct KallsymsMock {
         symbols: Vec<(u64, u64, &'static str)>,
         index: usize,
+        resets: usize,
     }
 
     impl KallsymsMock {
@@ -3115,12 +3153,16 @@ mod tests {
             Self {
                 symbols,
                 index: 0,
+                resets: 0,
             }
         }
     }
 
     impl ExportSymbolReader for KallsymsMock {
-        fn reset(&mut self) { self.index = 0; }
+        fn reset(&mut self) {
+            self.index = 0;
+            self.resets += 1;
+        }
 
         fn next(&mut self) -> bool {
             if self.index < self.symbols.len() {
@@ -3688,6 +3730,78 @@ mod tests {
             assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
             assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC + 1));
             assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 1024, 2 * SEC));
+        }
+    }
+
+    #[test]
+    fn ring_loss_preserves_core_text_but_not_dynamic_or_module_symbols() {
+        let mut machine = kernel_test_machine();
+        let core = 0xffffffff81000000;
+        let core_end = core + 0x200;
+        machine.os.bpf_lifecycle_loss = true;
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
+            time: 3 * SEC, start: BPF_X, len: 64, name: "new".to_string(),
+            name_is_exact: true, tag_is_known: true,
+        }], u64::MAX, true);
+
+        for pid in [10, 20] {
+            for time in [SEC, 3 * SEC] {
+                add_kernel_sample(&mut machine, pid, time, &[
+                    core + 16, core + 0x110, core_end - 1, core_end, BPF_X - 32,
+                    BPF_X + 8, BPF_X + 1024,
+                ]);
+            }
+        }
+
+        for _ in 0..2 {
+            let mut kallsyms = KallsymsMock::new(vec![
+                (core, core, "_stext"),
+                (core, core, "_stext"),
+                (core, core + 127, "core_fn"),
+                (core + 0x100, core + 0x11f, "[module] unexpected_module"),
+                (core + 0x180, BPF_X + 2048, "core_tail"),
+                (core_end, core_end, "_etext"),
+                (BPF_X - 64, BPF_X - 1, "[module] module_fn"),
+                (BPF_X, BPF_X + 63, "[bpf] final"),
+                (BPF_X + 1024, BPF_X + 1087, "unobserved_dynamic"),
+            ]);
+            machine.add_kernel_mappings_with(&mut kallsyms);
+            assert_eq!(1, kallsyms.resets);
+
+            for pid in [10, 20] {
+                for time in [SEC, 3 * SEC] {
+                    assert_eq!(Some("core_fn".to_string()), resolve_kernel(&machine, pid, core + 16, time));
+                    assert_eq!(Some("core_tail".to_string()), resolve_kernel(&machine, pid, core_end - 1, time));
+                    for addr in [core + 0x110, core_end, BPF_X - 32, BPF_X + 8, BPF_X + 1024] {
+                        assert_eq!(None, resolve_kernel(&machine, pid, addr, time), "{addr:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_loss_without_valid_core_text_bounds_suppresses_kernel_symbols() {
+        let core = 0xffffffff81000000;
+        let cases = [
+            vec![(core, core, "_stext"), (core + 16, core + 31, "core_fn")],
+            vec![(core + 16, core + 31, "core_fn"), (core + 0x200, core + 0x200, "_etext")],
+            vec![(0, 0, "_stext"), (core + 16, core + 31, "core_fn"), (core + 0x200, core + 0x200, "_etext")],
+            vec![(core + 0x200, core + 0x200, "_stext"), (core + 16, core + 31, "core_fn"), (core, core, "_etext")],
+            vec![(core, core, "_stext"), (core + 16, core + 31, "core_fn"), (core, core, "_etext")],
+            vec![(core, core, "_stext"), (core + 1, core + 1, "_stext"),
+                (core + 16, core + 31, "core_fn"), (core + 0x200, core + 0x200, "_etext")],
+            vec![(core, core, "_stext"), (core + 16, core + 31, "core_fn"),
+                (core + 0x200, core + 0x200, "_etext"), (core + 0x201, core + 0x201, "_etext")],
+        ];
+
+        for symbols in cases {
+            let mut machine = kernel_test_machine();
+            machine.os.bpf_lifecycle_loss = true;
+            add_kernel_sample(&mut machine, 10, SEC, &[core + 16]);
+            machine.add_kernel_mappings_with(&mut KallsymsMock::new(symbols));
+            assert_eq!(None, resolve_kernel(&machine, 10, core + 16, SEC));
         }
     }
 

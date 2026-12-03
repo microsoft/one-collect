@@ -290,7 +290,7 @@ Among overlapping live mappings, the most recently replayed load takes precedenc
 
 **Loss handling.** Attribution prefers unknown frames over stale or wrong names:
 
-- **Lifecycle records lost.** If ring loss can include lifecycle records, or a KSYMBOL record is malformed, dynamic lifetimes are discarded and final kernel symbols are not attributed. Terminal loss is detected through `PERF_FORMAT_LOST`, where available.
+- **Lifecycle records lost.** If ring loss can include lifecycle records, or a KSYMBOL record is malformed, dynamic lifetimes and final symbols outside core kernel text are discarded. Core text symbols remain available when `/proc/kallsyms` provides valid `_stext` and `_etext` bounds; otherwise kernel symbols remain unknown. Terminal loss is detected through `PERF_FORMAT_LOST`, where available.
 - **No lifecycle coverage.** If KSYMBOL descriptors could not be opened, only `[bpf]` names are withheld.
 - **Older kernels.** Kernels without `PERF_FORMAT_LOST` warn and remain best effort.
 - **CPU hotplug.** CPUs brought online after startup are not covered.
