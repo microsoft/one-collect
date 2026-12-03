@@ -85,11 +85,20 @@ pub use process::{
     ExportProcess,
     ExportProcessSample,
     ExportProcessReplay,
+    ExportMappingUnload,
 };
 
 pub mod mappings;
 pub use mappings::{
     ExportMapping,
+};
+
+pub mod kernel_dynamic;
+pub use kernel_dynamic::{
+    KernelDynamicSymbol,
+    KernelDynamicSymbolKind,
+    KernelDynamicSymbolStats,
+    KernelDynamicSymbols,
 };
 
 #[derive(Default)]
@@ -1321,6 +1330,19 @@ pub enum ExportFilterAction {
     Drop,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct PendingKernelDynamicSymbol {
+    time: u64,
+    address: u64,
+    len: u64,
+    kind: KernelDynamicSymbolKind,
+    unregister: bool,
+    name_id: usize,
+    is_perf: bool,
+    perf_extent_normalized: bool,
+}
+
 pub struct ExportMachine {
     settings: ExportSettings,
     strings: InternedStrings,
@@ -1335,6 +1357,12 @@ pub struct ExportMachine {
     kinds: Vec<String>,
     record_types: Vec<ExportRecordType>,
     map_index: usize,
+    kernel_dynamic_symbols: KernelDynamicSymbols,
+    #[cfg(target_os = "linux")]
+    /* Earlier cross-CPU records can arrive after a projection. */
+    kernel_dynamic_events: Vec<PendingKernelDynamicSymbol>,
+    #[cfg(target_os = "linux")]
+    kernel_dynamic_needs_replay: bool,
     drop_closures: Vec<Box<dyn FnMut()>>,
     start_date: Option<DateTime<Utc>>,
     start_qpc: Option<u64>,
@@ -1423,6 +1451,11 @@ impl ExportMachine {
             kinds: Vec::new(),
             record_types,
             map_index: 0,
+            kernel_dynamic_symbols: KernelDynamicSymbols::new(),
+            #[cfg(target_os = "linux")]
+            kernel_dynamic_events: Vec::new(),
+            #[cfg(target_os = "linux")]
+            kernel_dynamic_needs_replay: false,
             drop_closures: Vec::new(),
             start_date: None,
             start_qpc: None,
@@ -1526,6 +1559,7 @@ impl ExportMachine {
             /* Sort */
             process.sort_samples_by_time();
             process.sort_mappings_by_time();
+            process.sort_mapping_unloads_by_time();
         }
 
         /* Replays are immutable refs */
@@ -1834,6 +1868,304 @@ impl ExportMachine {
         self.os_add_dynamic_symbol(symbol)
     }
 
+    /// Records a kernel dynamic symbol (e.g. a BPF JIT image) being
+    /// registered or unregistered at `time`. These are used when kernel
+    /// mappings are added so that samples resolve against the code that was
+    /// loaded when they were taken, even if it was unloaded before the
+    /// trace was finalized. Records are reconciled in timestamp order when
+    /// kernel mappings are added, along with records collected from perf.
+    /// The caller-provided extent is treated as exact, including for BPF
+    /// trampolines.
+    #[cfg(target_os = "linux")]
+    pub fn add_kernel_dynamic_symbol(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        unregister: bool,
+        name: &str) {
+        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name, false);
+    }
+
+    /// Returns the reconciled symbols. On Linux, new records and snapshots
+    /// are applied when kernel mappings are added. On other platforms this
+    /// collection remains empty.
+    pub fn kernel_dynamic_symbols(&self) -> &KernelDynamicSymbols {
+        &self.kernel_dynamic_symbols
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_kernel_dynamic_symbol(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        unregister: bool,
+        name: &str,
+        perf_extent_normalized: bool) {
+        self.queue_kernel_dynamic_symbol_with_source(
+            time, address, len, kind, unregister, name, false, perf_extent_normalized);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn queue_kernel_dynamic_symbol_with_source(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        unregister: bool,
+        name: &str,
+        is_perf: bool,
+        perf_extent_normalized: bool) {
+        let name_id = self.strings.to_id(name);
+        self.kernel_dynamic_events.push(PendingKernelDynamicSymbol {
+            time, address, len, kind, unregister, name_id, is_perf, perf_extent_normalized,
+        });
+        self.kernel_dynamic_needs_replay = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn queue_perf_kernel_dynamic_symbol(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        unregister: bool,
+        name: &str) {
+        let perf_extent_normalized = name.starts_with("[bpf] bpf_trampoline_") && len != 0 &&
+            address.checked_add(len).is_some();
+        let len = if perf_extent_normalized {
+            self.kernel_dynamic_symbols.mask_uncertain_range(address, len);
+            1
+        } else {
+            len
+        };
+        self.queue_kernel_dynamic_symbol_with_source(
+            time, address, len, kind, unregister, name, true, perf_extent_normalized);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_pending_kernel_dynamic_symbols(&mut self) {
+        if !self.kernel_dynamic_needs_replay {
+            return;
+        }
+        self.kernel_dynamic_needs_replay = false;
+        self.kernel_dynamic_symbols.reset_for_replay();
+        let mut pending = self.kernel_dynamic_events.clone();
+        pending.sort_by_key(|event| event.time);
+        let valid = |event: &PendingKernelDynamicSymbol| {
+            event.len != 0 && event.address.checked_add(event.len).is_some()
+        };
+        let key = |event: &PendingKernelDynamicSymbol| {
+            (event.address, event.len, event.kind, event.name_id)
+        };
+
+        // An exact unload can establish the extent of a preceding perf-only
+        // registration, but not across another overlapping observation.
+        if pending.iter().any(|event| !event.is_perf && event.unregister && valid(event)) {
+            let mut last_at_address = HashMap::<u64, Vec<usize>>::new();
+            let mut first = 0;
+            while first < pending.len() {
+                let end = first + pending[first..].partition_point(|event| event.time == pending[first].time);
+                for index in first..end {
+                    let event = pending[index];
+                    if !event.is_perf && event.unregister && valid(&event) {
+                        if let Some(previous) = last_at_address.get(&event.address) {
+                            let load = pending[previous[0]];
+                            if previous.iter().all(|&i| pending[i].perf_extent_normalized &&
+                                !pending[i].unregister && pending[i].kind == event.kind &&
+                                pending[i].name_id == event.name_id) {
+                                let overlaps = |other: &PendingKernelDynamicSymbol| {
+                                    valid(other) && other.address < event.address + event.len &&
+                                        event.address < other.address + other.len
+                                };
+                                let start = pending.partition_point(|other| other.time < load.time);
+                                let ambiguous = (start..end).any(|i| {
+                                    let other = pending[i];
+                                    let matching_load = other.time == load.time && other.address == event.address &&
+                                        other.perf_extent_normalized && !other.unregister &&
+                                        other.kind == event.kind && other.name_id == event.name_id;
+                                    let matching_unload = other.time == event.time && other.address == event.address &&
+                                        other.perf_extent_normalized && other.unregister &&
+                                        other.kind == event.kind && other.name_id == event.name_id;
+                                    i != index && !matching_load && !matching_unload && overlaps(&other)
+                                });
+                                if !ambiguous {
+                                    for &i in previous {
+                                        pending[i].len = event.len;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut at_address = HashMap::<u64, Vec<usize>>::new();
+                for index in first..end {
+                    at_address.entry(pending[index].address).or_default().push(index);
+                }
+                last_at_address.extend(at_address);
+                first = end;
+            }
+        }
+
+        let mut manual_extents = HashMap::<
+            (u64, KernelDynamicSymbolKind, usize), u64>::new();
+        let mut first = 0;
+        while first < pending.len() {
+            let end = first + pending[first..].partition_point(|event| event.time == pending[first].time);
+            let raw_group = &pending[first..end];
+            let mut group = raw_group.to_vec();
+            for event in &mut group {
+                if !event.perf_extent_normalized {
+                    continue;
+                }
+                let identity = (event.address, event.kind, event.name_id);
+                let exact = raw_group.iter()
+                    .find(|candidate| !candidate.is_perf &&
+                        valid(candidate) &&
+                        candidate.address == event.address &&
+                        candidate.kind == event.kind &&
+                        candidate.name_id == event.name_id &&
+                        candidate.unregister == event.unregister)
+                    .map(|candidate| candidate.len)
+                    .or_else(|| event.unregister.then(|| manual_extents.get(&identity).copied()).flatten());
+                if let Some(exact) = exact {
+                    event.len = exact;
+                }
+            }
+            // Preserve explicit, ordered manual lifecycles when no other
+            // overlapping registration makes same-tick order ambiguous.
+            let mut manual_state = HashMap::new();
+            let mut ordered = HashSet::new();
+            for event in &group {
+                if event.is_perf || !valid(event) {
+                    continue;
+                }
+                let state = manual_state.entry(key(event)).or_insert(0);
+                if event.unregister {
+                    if *state == 1 { *state = 2; }
+                } else {
+                    if *state == 2 { ordered.insert(key(event)); }
+                    *state = 1;
+                }
+            }
+            ordered.retain(|identity| {
+                !group.iter().any(|event| {
+                    if !valid(event) { return false; }
+                    if key(event) == *identity {
+                        return event.is_perf && (!event.perf_extent_normalized ||
+                            !group.iter().any(|manual| {
+                                !manual.is_perf && key(manual) == *identity &&
+                                    manual.unregister == event.unregister
+                            }));
+                    }
+                    !event.unregister && event.address < identity.0 + identity.1 &&
+                        identity.0 < event.address + event.len
+                })
+            });
+            let registrations: HashSet<_> = group.iter()
+                .filter(|event| !event.unregister && !ordered.contains(&key(event))).map(key).collect();
+            let mut closed_prior = HashSet::new();
+            let mut early = Vec::new();
+            let mut late = HashMap::<_, Vec<PendingKernelDynamicSymbol>>::new();
+            for event in group.iter().filter(|event| event.unregister && !ordered.contains(&key(event))) {
+                let identity = key(event);
+                let closes_prior = self.kernel_dynamic_symbols.has_open_identity(
+                    event.address, event.len, event.kind, event.name_id) &&
+                    closed_prior.insert(identity);
+                if !closes_prior && registrations.contains(&identity) {
+                    late.entry(identity).or_default().push(*event);
+                } else {
+                    early.push(*event);
+                }
+            }
+            for event in early {
+                self.apply_kernel_dynamic_symbol(event);
+            }
+            let mut applied = HashSet::new();
+            for event in group.iter().filter(|event| !event.unregister && !ordered.contains(&key(event))) {
+                let identity = key(event);
+                if applied.insert(identity) {
+                    self.apply_kernel_dynamic_symbol(*event);
+                    if let Some(unregisters) = late.remove(&identity) {
+                        for unregister in unregisters {
+                            self.apply_kernel_dynamic_symbol(unregister);
+                        }
+                    }
+                } else {
+                    self.kernel_dynamic_symbols.stats_mut().duplicates += 1;
+                }
+            }
+            for event in group.iter().filter(|event| ordered.contains(&key(event))) {
+                if event.is_perf {
+                    self.kernel_dynamic_symbols.stats_mut().duplicates += 1;
+                } else {
+                    self.apply_kernel_dynamic_symbol(*event);
+                }
+            }
+            manual_extents.retain(|&(address, kind, name_id), len| {
+                self.kernel_dynamic_symbols.has_open_identity(address, *len, kind, name_id)
+            });
+            for event in raw_group.iter().filter(|event| {
+                !event.is_perf && !event.unregister && valid(event)
+            }) {
+                if self.kernel_dynamic_symbols.has_open_identity(
+                    event.address, event.len, event.kind, event.name_id) {
+                    manual_extents.insert((event.address, event.kind, event.name_id), event.len);
+                }
+            }
+            first = end;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_kernel_dynamic_symbol(&mut self, event: PendingKernelDynamicSymbol) {
+        if event.unregister {
+            self.kernel_dynamic_symbols.unregister(
+                event.time, event.address, event.len, event.kind, event.name_id);
+        } else {
+            self.kernel_dynamic_symbols.register(
+                event.time, event.address, event.len, event.kind, event.name_id);
+        }
+    }
+
+    /// Records that `name` was observed loaded at `[address, address + len)`
+    /// at `time` by enumerating the system (e.g. already loaded BPF
+    /// programs). Unlike [`Self::add_kernel_dynamic_symbol`], this may be
+    /// called at any point relative to records; snapshots are reconciled
+    /// with records when kernel mappings are added.
+    #[cfg(target_os = "linux")]
+    pub fn add_kernel_dynamic_snapshot(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        name: &str) {
+        self.add_kernel_dynamic_snapshot_with_name_certainty(time, address, len, kind, name, true, true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add_kernel_dynamic_snapshot_with_name_certainty(
+        &mut self,
+        time: u64,
+        address: u64,
+        len: u64,
+        kind: KernelDynamicSymbolKind,
+        name: &str,
+        name_is_exact: bool,
+        tag_is_known: bool) {
+        let name_id = self.strings.to_id(name);
+
+        self.kernel_dynamic_symbols.add_snapshot_with_name_certainty(
+            time, address, len, kind, name_id, name_is_exact, tag_is_known);
+        self.kernel_dynamic_needs_replay = true;
+    }
+
     pub fn capture_file_symbol_metadata(&mut self) {
         self.os_capture_file_symbol_metadata();
     }
@@ -1845,8 +2177,14 @@ impl ExportMachine {
 
     pub fn resolve_local_anon_symbols(&mut self) {
         /* Dynamic symbols need to be mapped before resolving */
+        let mut used_mapping_ids: HashSet<_> = self.procs.values()
+            .flat_map(|process| {
+                process.mappings().iter().map(|mapping| mapping.id())
+                    .chain(process.mapping_unloads().iter().map(|unload| unload.id()))
+            })
+            .collect();
         for proc in self.procs.values_mut() {
-            proc.add_dynamic_symbol_mappings(&mut self.map_index);
+            proc.add_dynamic_symbol_mappings_with_used_ids(&mut self.map_index, &mut used_mapping_ids);
         }
 
         self.os_resolve_local_anon_symbols();
@@ -2186,6 +2524,290 @@ pub trait ExportSessionHelp {
 mod tests {
     use super::*;
     use crate::event::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn kernel_lifecycle_recording_is_linux_only() {
+        trait LinuxOnly {
+            fn add_kernel_dynamic_symbol(&mut self) {}
+            fn add_kernel_dynamic_snapshot(&mut self) {}
+        }
+        impl LinuxOnly for ExportMachine {}
+
+        let mut machine = ExportMachine::new(ExportSettings::default());
+        machine.add_kernel_dynamic_symbol();
+        machine.add_kernel_dynamic_snapshot();
+    }
+
+    #[cfg(target_os = "linux")]
+    struct EmptyKernelSymbols;
+
+    #[cfg(target_os = "linux")]
+    impl ExportSymbolReader for EmptyKernelSymbols {
+        fn reset(&mut self) {}
+        fn next(&mut self) -> bool { false }
+        fn start(&self) -> u64 { unreachable!() }
+        fn end(&self) -> u64 { unreachable!() }
+        fn name(&self) -> &str { unreachable!() }
+        fn demangle(&mut self) -> Option<String> { None }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dynamic_test_machine() -> ExportMachine {
+        ExportMachine::new(ExportSettings::new(CallstackHelper::new()).without_process_fs())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dynamic_name(machine: &ExportMachine, address: u64, time: u64) -> Option<&str> {
+        let symbol = machine.kernel_dynamic_symbols().find(address, time)?;
+        machine.strings().from_id(symbol.name_id()).ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn equal_time_temporary_generation_does_not_retire_replacement() {
+        const X: u64 = 0xffffffffc0001000;
+        for events in [
+            [(false, "B"), (true, "B"), (false, "C")],
+            [(true, "B"), (false, "B"), (false, "C")],
+        ] {
+            let mut machine = dynamic_test_machine();
+            machine.add_kernel_dynamic_symbol(1, X, 64, KernelDynamicSymbolKind::Bpf, false, "A");
+            machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, true, "A");
+            for (unregister, name) in events {
+                machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, unregister, name);
+            }
+            // The same registration may be reported by multiple perf events.
+            machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, false, "B");
+            machine.apply_pending_kernel_dynamic_symbols();
+            assert_eq!(Some("A"), dynamic_name(&machine, X, 9));
+            assert_eq!(Some("C"), dynamic_name(&machine, X, 10));
+            assert_eq!(Some("C"), dynamic_name(&machine, X, 11));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manual_trampoline_extent_is_exact_and_shares_ordered_replay_with_perf() {
+        const X: u64 = 0xffffffffc0001000;
+        const NAME: &str = "[bpf] bpf_trampoline_manual";
+        let mut machine = dynamic_test_machine();
+        let sample_kind = machine.sample_kind("cpu");
+        for time in [5, 15, 25] {
+            machine.add_sample(time, MetricValue::Count(1), 10, 10, 0, sample_kind, &[X + 63]).unwrap();
+        }
+        // Insert both sources out of order, including after an initial projection.
+        machine.add_kernel_dynamic_symbol(20, X, 64, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        machine.queue_perf_kernel_dynamic_symbol(30, X + 128, 64, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+        machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.queue_perf_kernel_dynamic_symbol(1, X + 128, 64, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+
+        assert_eq!(None, dynamic_name(&machine, X + 63, 5));
+        assert_eq!(Some(NAME), dynamic_name(&machine, X + 63, 15));
+        assert_eq!(None, dynamic_name(&machine, X + 64, 15));
+        assert_eq!(None, dynamic_name(&machine, X + 63, 25));
+        let mapping = machine.find_process(10).unwrap().find_mapping(X + 63, Some(15)).unwrap();
+        assert_eq!(NAME, machine.strings().from_id(mapping.symbols()[0].name_id()).unwrap());
+        assert_eq!(Some(NAME), dynamic_name(&machine, X + 128, 15));
+        assert_eq!(None, dynamic_name(&machine, X + 129, 15));
+        assert!(!machine.kernel_dynamic_symbols.range_index().any_contains(X + 64));
+        assert!(machine.kernel_dynamic_symbols.range_index().any_contains(X + 191));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf_trampoline_invalid_extent_does_not_mask_or_truncate() {
+        let mut machine = dynamic_test_machine();
+        machine.queue_perf_kernel_dynamic_symbol(
+            1, u64::MAX - 1, 4, KernelDynamicSymbolKind::OutOfLine, false, "[bpf] bpf_trampoline_x");
+        machine.apply_pending_kernel_dynamic_symbols();
+        assert_eq!(1, machine.kernel_dynamic_symbols().stats().invalid);
+        assert!(!machine.kernel_dynamic_symbols.has_uncertain_ranges());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_time_manual_trampoline_extent_wins_over_perf_page_extent() {
+        const X: u64 = 0xffffffffc0004000;
+        const NAME: &str = "[bpf] bpf_trampoline_exact";
+        for perf_first in [false, true] {
+            let mut machine = dynamic_test_machine();
+            if perf_first {
+                machine.queue_perf_kernel_dynamic_symbol(
+                    10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            }
+            machine.add_kernel_dynamic_symbol(
+                10, X, 128, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            if !perf_first {
+                machine.queue_perf_kernel_dynamic_symbol(
+                    10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            }
+            machine.add_kernel_dynamic_symbol(
+                20, X, 128, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            machine.queue_perf_kernel_dynamic_symbol(
+                20, X, 4096, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+
+            machine.apply_pending_kernel_dynamic_symbols();
+
+            assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 128, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 64, 20));
+            assert_eq!(128, machine.kernel_dynamic_symbols().symbols()[0].len());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trampoline_perf_unregister_ends_cached_manual_extent() {
+        const X: u64 = 0x10000;
+        const NAME: &str = "[bpf] bpf_trampoline_reuse";
+        for unregister in [false, true] {
+            let mut machine = dynamic_test_machine();
+            machine.add_kernel_dynamic_symbol(10, X, 128, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            machine.queue_perf_kernel_dynamic_symbol(10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            if unregister {
+                machine.queue_perf_kernel_dynamic_symbol(20, X, 4096, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            }
+            machine.queue_perf_kernel_dynamic_symbol(30, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            machine.apply_pending_kernel_dynamic_symbols();
+
+            assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 64, 35));
+            assert_eq!(Some(NAME), dynamic_name(&machine, X, 35));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_manual_trampoline_extent_does_not_replace_valid_perf_extent() {
+        const X: u64 = 0x10000;
+        const NAME: &str = "[bpf] bpf_trampoline_invalid_manual";
+        for invalid_len in [0, u64::MAX] {
+            for manual_time in [5, 10] {
+                let mut machine = dynamic_test_machine();
+                machine.add_kernel_dynamic_symbol(manual_time, X, invalid_len, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+                machine.queue_perf_kernel_dynamic_symbol(10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+                machine.apply_pending_kernel_dynamic_symbols();
+
+                assert_eq!(1, machine.kernel_dynamic_symbols().stats().invalid);
+                assert_eq!(Some(NAME), dynamic_name(&machine, X, 10));
+                assert_eq!(None, dynamic_name(&machine, X + 1, 10));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordered_same_time_manual_trampoline_replacement_remains_open() {
+        const X: u64 = 0x10000;
+        const NAME: &str = "[bpf] bpf_trampoline_ordered";
+        for with_perf in [false, true] {
+            let mut machine = dynamic_test_machine();
+            for unregister in [false, true, false] {
+                machine.add_kernel_dynamic_symbol(10, X, 128, KernelDynamicSymbolKind::OutOfLine, unregister, NAME);
+                if with_perf {
+                    machine.queue_perf_kernel_dynamic_symbol(
+                        10, X, 4096, KernelDynamicSymbolKind::OutOfLine, unregister, NAME);
+                }
+            }
+            machine.apply_pending_kernel_dynamic_symbols();
+
+            assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 10));
+            assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 11));
+            assert_eq!(2, machine.kernel_dynamic_symbols().stats().registers);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_trampoline_unload_refines_unambiguous_perf_registration() {
+        const X: u64 = 0x10000;
+        const NAME: &str = "[bpf] bpf_trampoline_unload";
+        for perf_unload_first in [None, Some(false), Some(true)] {
+            let mut machine = dynamic_test_machine();
+            for _ in 0..2 {
+                machine.queue_perf_kernel_dynamic_symbol(10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            }
+            if perf_unload_first == Some(true) {
+                machine.queue_perf_kernel_dynamic_symbol(20, X, 4096, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            }
+            machine.add_kernel_dynamic_symbol(20, X, 128, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            if perf_unload_first == Some(false) {
+                machine.queue_perf_kernel_dynamic_symbol(20, X, 4096, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            }
+            machine.apply_pending_kernel_dynamic_symbols();
+
+            assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 128, 15));
+            assert_eq!(None, dynamic_name(&machine, X + 64, 20));
+            assert_eq!(0, machine.kernel_dynamic_symbols().stats().mismatched_unregisters);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_trampoline_unload_does_not_refine_ambiguous_registration() {
+        const X: u64 = 0x10000;
+        const NAME: &str = "[bpf] bpf_trampoline_unload";
+        for overlap_time in [10, 15, 20] {
+            let mut machine = dynamic_test_machine();
+            machine.queue_perf_kernel_dynamic_symbol(10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+            machine.add_kernel_dynamic_symbol(overlap_time, X + 64, 16, KernelDynamicSymbolKind::Bpf, false, "other");
+            machine.add_kernel_dynamic_symbol(20, X, 128, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+            machine.apply_pending_kernel_dynamic_symbols();
+
+            assert_eq!(None, dynamic_name(&machine, X + 32, 12));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn projection_reconciles_earlier_lifecycle_records_and_snapshots() {
+        const X: u64 = 0xffffffffc0001000;
+        let mut machine = dynamic_test_machine();
+        let kind = machine.sample_kind("cpu");
+        for time in [4, 8, 12, 16, 22] {
+            machine.add_sample(time, MetricValue::Count(1), 10, 10, 0, kind, &[X]).unwrap();
+        }
+        machine.add_sample(12, MetricValue::Count(1), 10, 10, 0, kind, &[X + 128]).unwrap();
+        machine.add_kernel_dynamic_snapshot(12, X, 64, KernelDynamicSymbolKind::Bpf, "B");
+        machine.add_kernel_dynamic_snapshot(12, X + 128, 64, KernelDynamicSymbolKind::Bpf, "snapshot only");
+        machine.add_kernel_dynamic_symbol(15, X, 64, KernelDynamicSymbolKind::Bpf, true, "B");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+
+        machine.add_kernel_dynamic_symbol(2, X, 64, KernelDynamicSymbolKind::Bpf, false, "A");
+        machine.add_kernel_dynamic_symbol(5, X, 64, KernelDynamicSymbolKind::Bpf, true, "A");
+        machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, false, "B");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        assert_eq!(Some("snapshot only"), dynamic_name(&machine, X + 128, 12));
+        for (time, expected) in [(4, Some("A")), (8, None), (12, Some("B")), (16, None), (22, None)] {
+            assert_eq!(expected, dynamic_name(&machine, X, time), "time {time}");
+            let actual = machine.find_process(10).unwrap().find_mapping(X, Some(time))
+                .and_then(|mapping| mapping.symbols().first())
+                .and_then(|symbol| machine.strings().from_id(symbol.name_id()).ok());
+            assert_eq!(expected, actual, "projected time {time}");
+        }
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        assert_eq!(None, dynamic_name(&machine, X, 22));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn older_snapshot_after_projection_reconciles_with_newer_snapshot() {
+        const X: u64 = 0xffffffffc0001000;
+        let mut machine = dynamic_test_machine();
+        let kind = machine.sample_kind("cpu");
+        machine.add_sample(25, MetricValue::Count(1), 10, 10, 0, kind, &[X]).unwrap();
+        machine.add_kernel_dynamic_snapshot(30, X, 64, KernelDynamicSymbolKind::Bpf, "B");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        machine.add_kernel_dynamic_snapshot(20, X, 64, KernelDynamicSymbolKind::Bpf, "A");
+        machine.add_kernel_mappings_with(&mut EmptyKernelSymbols);
+        assert_eq!(Some("A"), dynamic_name(&machine, X, 20));
+        assert_eq!(None, dynamic_name(&machine, X, 25));
+        assert_eq!(Some("B"), dynamic_name(&machine, X, 30));
+    }
 
     #[test]
     fn aggregates_lost_events() {

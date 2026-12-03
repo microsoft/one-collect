@@ -16,6 +16,11 @@ struct pollfd {}
 type BoxedBuilderHook = Box<dyn FnOnce(&mut RingBufSessionBuilder)>;
 type BoxedSessionHook = Box<dyn FnOnce(&mut PerfSession)>;
 
+enum RecordRoute<'a> {
+    Timed(u64, &'a CpuRingBuf),
+    MalformedKsymbol(u16),
+}
+
 struct RingBufSessionHook {
     builder_hook: Option<BoxedBuilderHook>,
     session_hook: Option<BoxedSessionHook>,
@@ -438,6 +443,14 @@ impl RingBufSessionBuilder {
     }
 
     pub fn build(&mut self) -> IOResult<PerfSession> {
+        self.build_inner(false)
+    }
+
+    pub(crate) fn build_for_environment_capture(&mut self) -> IOResult<PerfSession> {
+        self.build_inner(true)
+    }
+
+    fn build_inner(&mut self, reserve_environment: bool) -> IOResult<PerfSession> {
         debug!(
             "RingBufSessionBuilder::build: pages={}, target_pids={:?}",
             self.pages, self.target_pids
@@ -500,7 +513,7 @@ impl RingBufSessionBuilder {
             self.soft_page_faults_builder.take(),
             self.hard_page_faults_builder.take());
 
-        source.build()?;
+        source.build(reserve_environment)?;
 
         let mut session = PerfSession::new(Box::new(source));
 
@@ -524,8 +537,13 @@ pub struct RingBufDataSource {
     temp: Vec<u8>,
     leader_ids: HashMap<u32, u64>,
     ring_bufs: HashMap<u64, CpuRingBuf>,
+    ksymbol_buf_ids: HashSet<u64>,
+    environment_fds: Vec<File>,
+    system_wide_ksymbols: bool,
+    ksymbol_coverage_start: Option<u64>,
     pages: usize,
     enabled: bool,
+    recording_started: bool,
     target_pids: Option<Vec<i32>>,
     target_cpus: Option<Vec<u16>>,
     kernel_builder: Option<RingBufBuilder<Kernel>>,
@@ -537,6 +555,7 @@ pub struct RingBufDataSource {
     hard_page_faults_builder: Option<RingBufBuilder<PageFaults>>,
     next_time: Option<u64>,
     oldest_cpu: Option<usize>,
+    reselect_buffer: bool,
     cpu_to_reader_index: Vec<Option<usize>>,
     wait_fds: Vec<pollfd>,
     in_process_ring_buf: Option<InProcessRingBuf>,
@@ -560,6 +579,10 @@ impl RingBufDataSource {
             temp: Vec::new(),
             leader_ids: HashMap::new(),
             ring_bufs: HashMap::new(),
+            ksymbol_buf_ids: HashSet::new(),
+            environment_fds: Vec::new(),
+            system_wide_ksymbols: false,
+            ksymbol_coverage_start: None,
             pages,
             target_pids,
             target_cpus,
@@ -572,9 +595,11 @@ impl RingBufDataSource {
             hard_page_faults_builder,
             next_time: None,
             oldest_cpu: None,
+            reselect_buffer: false,
             cpu_to_reader_index: Vec::new(),
             wait_fds: Vec::new(),
             enabled: false,
+            recording_started: false,
             in_process_ring_buf: None,
         }
     }
@@ -591,7 +616,7 @@ impl RingBufDataSource {
          * redirect them to the kernel leader buffers on the
          * same CPU.
          */
-        for i in 0..cpu_count() {
+        for (&i, &leader_id) in leader_ids {
             /* Only enable online/target CPUs */
             if let Some(target_cpus) = target_cpus {
                 if !target_cpus.contains(&(i as u16)) {
@@ -599,7 +624,6 @@ impl RingBufDataSource {
                 }
             }
 
-            let leader_id = leader_ids[&i];
             let leader = &ring_bufs[&leader_id];
             let mut cpu_buf = common_buf.for_cpu(i);
 
@@ -664,6 +688,94 @@ impl RingBufDataSource {
         ring_bufs.retain(|id, _| before.contains(id));
     }
 
+    fn add_system_wide_ksymbol_bufs(
+        ring_bufs: &mut HashMap<u64, CpuRingBuf>,
+        ksymbol_buf_ids: &mut HashSet<u64>,
+        add: impl FnOnce(&mut HashMap<u64, CpuRingBuf>) -> IOResult<()>) -> bool {
+        let before: HashSet<u64> = ring_bufs.keys().copied().collect();
+        if let Err(err) = add(ring_bufs) {
+            Self::remove_new_bufs(ring_bufs, &before);
+            /* Task-scoped records can miss unloads performed by other tasks. */
+            warn!("Unable to observe kernel dynamic symbols system wide ({}); \
+                BPF symbols may be unknown", err);
+            return false;
+        }
+
+        ksymbol_buf_ids.extend(ring_bufs.keys().filter(|id| !before.contains(id)).copied());
+        true
+    }
+
+    fn reclaim_ksymbol_bufs(
+        ring_bufs: &mut HashMap<u64, CpuRingBuf>,
+        ksymbol_buf_ids: &mut HashSet<u64>,
+        allow_reclaim: bool,
+        required: &str) -> bool {
+        if !allow_reclaim || ksymbol_buf_ids.is_empty() {
+            return false;
+        }
+
+        warn!("Closing optional kernel dynamic symbol descriptors to make room for {}; \
+            BPF symbols may be unknown", required);
+        for id in ksymbol_buf_ids.drain() {
+            if let Some(buf) = ring_bufs.get_mut(&id) {
+                if let Some(fd) = buf.fd.take() {
+                    unsafe { libc::close(fd); }
+                }
+            }
+        }
+
+        // Keep the closed buffers' metadata so already queued records remain decodable.
+        true
+    }
+
+    fn add_required_bufs<T>(
+        ring_bufs: &mut HashMap<u64, CpuRingBuf>,
+        ksymbol_buf_ids: &mut HashSet<u64>,
+        allow_reclaim: bool,
+        required: &str,
+        mut add: impl FnMut(&mut HashMap<u64, CpuRingBuf>) -> IOResult<T>) -> IOResult<(HashSet<u64>, T)> {
+        let before: HashSet<u64> = ring_bufs.keys().copied().collect();
+        match add(ring_bufs) {
+            Ok(value) => return Ok((before, value)),
+            Err(err) => {
+                Self::remove_new_bufs(ring_bufs, &before);
+                if !matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+                    || !Self::reclaim_ksymbol_bufs(
+                        ring_bufs, ksymbol_buf_ids, allow_reclaim, required) {
+                    return Err(err);
+                }
+            },
+        }
+
+        let before: HashSet<u64> = ring_bufs.keys().copied().collect();
+        match add(ring_bufs) {
+            Ok(value) => Ok((before, value)),
+            Err(err) => {
+                Self::remove_new_bufs(ring_bufs, &before);
+                Err(err)
+            },
+        }
+    }
+
+    fn add_required_bpf_bufs(
+        ring_bufs: &mut HashMap<u64, CpuRingBuf>,
+        ksymbol_buf_ids: &mut HashSet<u64>,
+        allow_reclaim: bool,
+        mut add: impl FnMut(&mut HashMap<u64, CpuRingBuf>, &mut Vec<PerfDataFile>) -> IOResult<()>) -> IOResult<Vec<PerfDataFile>> {
+        let (_, files) = Self::add_required_bufs(
+            ring_bufs,
+            ksymbol_buf_ids,
+            allow_reclaim,
+            "BPF output",
+            |ring_bufs| {
+                // A failed attempt's file entries must not survive the retry.
+                let mut files = Vec::new();
+                add(ring_bufs, &mut files)?;
+                Ok(files)
+            })?;
+        Ok(files)
+    }
+
     fn tasks_for_pids(pids: &mut Vec<i32>) {
         let mut tasks = HashSet::new();
 
@@ -682,16 +794,25 @@ impl RingBufDataSource {
         }
     }
 
-    fn build(&mut self) -> IOResult<()> {
+    fn reserve_environment_fds(
+        mut open: impl FnMut() -> IOResult<File>) -> IOResult<Vec<File>> {
+        // /proc enumeration holds a directory open while reading one process file.
+        let mut fds = Vec::with_capacity(2);
+        for _ in 0..2 {
+            fds.push(open().map_err(|err| IOError::new(
+                err.kind(),
+                format!("Unable to reserve descriptors for startup process metadata: {}", err)))?);
+        }
+        Ok(fds)
+    }
+
+    fn build(&mut self, reserve_environment: bool) -> IOResult<()> {
         debug!(
             "RingBufDataSource::build: pages={}, target_pids={:?}",
             self.pages, self.target_pids
         );
 
-        /* Always required */
-        let common = self.kernel_builder
-            .get_or_insert_with(RingBufBuilder::for_kernel)
-            .build();
+        PerfSession::increase_nofile_limit();
 
         let empty_pids = Vec::new();
 
@@ -709,6 +830,21 @@ impl RingBufDataSource {
             },
             None => { &empty_pids },
         };
+
+        // Reserve before leaders as well as optional KSYMBOL descriptors, so
+        // later setup cannot consume the slots needed by capture_environment.
+        if reserve_environment {
+            self.environment_fds = Self::reserve_environment_fds(|| File::open("/proc"))?;
+        }
+
+        let kernel_builder = self.kernel_builder
+            .get_or_insert_with(RingBufBuilder::for_kernel);
+        let common = if pids.is_empty() {
+            kernel_builder.build()
+        } else {
+            kernel_builder.build_without_ksymbol_records()
+        };
+        let leader_ksymbols = pids.is_empty() && kernel_builder.ksymbol_only().is_some();
 
         self.cpu_to_reader_index.resize(cpu_count() as usize, None);
 
@@ -875,6 +1011,26 @@ impl RingBufDataSource {
             }
         }
 
+        /*
+         * Allocate the optional sideband after the fixed required descriptors.
+         * Before recording starts, later required events and BPF maps can
+         * reclaim it if they run out of fds. Never stop lifecycle capture
+         * once recording has started.
+         * Use one scope at a time: duplicate task and CPU subscriptions can
+         * corrupt ksymbol record trailers on some kernels.
+         */
+        self.system_wide_ksymbols = leader_ksymbols;
+        if !pids.is_empty() {
+            if let Some(ksymbols) = self.kernel_builder.as_ref()
+                .and_then(|builder| builder.ksymbol_only()) {
+                self.system_wide_ksymbols = Self::add_system_wide_ksymbol_bufs(
+                    &mut self.ring_bufs,
+                    &mut self.ksymbol_buf_ids,
+                    |ring_bufs| Self::add_cpu_bufs(
+                        None, &None, &self.leader_ids, ring_bufs, &ksymbols, None));
+            }
+        }
+
         /* Create in-process ring buffer for capture_environment.
          * The reader is added to the normal readers/cursors so that
          * in-process events are processed in time order alongside
@@ -890,7 +1046,7 @@ impl RingBufDataSource {
          * look up the attributes for in-process records (which use
          * identifier 0). */
         let common_attrs = Rc::new(RingBufBuilder::common_attributes());
-        self.ring_bufs.insert(0, CpuRingBuf::new(0, common_attrs));
+        self.ring_bufs.insert(0, CpuRingBuf::for_in_process(common_attrs));
 
         info!(
             "RingBufDataSource built successfully: ring_buf_count={}, reader_count={}",
@@ -900,15 +1056,48 @@ impl RingBufDataSource {
         Ok(())
     }
 
+    fn control_ring_bufs(
+        &self,
+        enabling: bool,
+        mut control: impl FnMut(&CpuRingBuf) -> IOResult<()>) -> IOResult<()> {
+        /*
+         * Some leader rings themselves carry KSYMBOL records; classify by
+         * attributes, not just the separately allocated sideband IDs.
+         */
+        for ksymbols in [enabling, !enabling] {
+            self.control_ring_bufs_matching(ksymbols, &mut control)?;
+        }
+        Ok(())
+    }
+
+    fn control_ring_bufs_matching(
+        &self,
+        ksymbols: bool,
+        control: &mut impl FnMut(&CpuRingBuf) -> IOResult<()>) -> IOResult<()> {
+        for rb in self.ring_bufs.values() {
+            if rb.is_open() && (rb.attributes.flags & FLAG_KSYMBOL != 0) == ksymbols {
+                control(rb)?;
+            }
+        }
+        Ok(())
+    }
+
     fn enable(&mut self) -> IOResult<()> {
         debug!("RingBufDataSource::enable: enabling {} ring buffers", self.ring_bufs.len());
 
-        for rb in self.ring_bufs.values() {
-            if !rb.is_open() {
-                continue;
+        // An unsuccessful enable may already have enabled some descriptors.
+        self.recording_started = true;
+        self.ksymbol_coverage_start = None;
+        self.control_ring_bufs_matching(true, &mut |rb| rb.enable())?;
+        if self.has_system_wide_ksymbols() {
+            let timestamp = perf_timestamp(&RingBufBuilder::common_attributes());
+            if timestamp != 0 {
+                self.ksymbol_coverage_start = Some(timestamp);
+            } else {
+                warn!("Unable to determine complete kernel symbol coverage start");
             }
-            rb.enable()?;
         }
+        self.control_ring_bufs_matching(false, &mut |rb| rb.enable())?;
 
         self.enabled = true;
 
@@ -920,12 +1109,7 @@ impl RingBufDataSource {
     fn disable(&mut self) -> IOResult<()> {
         debug!("RingBufDataSource::disable: disabling {} ring buffers", self.ring_bufs.len());
 
-        for rb in self.ring_bufs.values() {
-            if !rb.is_open() {
-                continue;
-            }
-            rb.disable()?;
-        }
+        self.control_ring_bufs(false, |rb| rb.disable())?;
 
         self.enabled = false;
 
@@ -994,85 +1178,117 @@ impl RingBufDataSource {
     }
 
     fn read_time<'a>(
-        reader: &'a CpuRingReader,
-        cursor: &'a mut CpuRingCursor,
-        ring_bufs: &'a HashMap<u64, CpuRingBuf>) -> Option<(u64, &'a CpuRingBuf)> {
-        let mut start = 0;
+        reader: &CpuRingReader,
+        cursor: &mut CpuRingCursor,
+        ring_bufs: &'a HashMap<u64, CpuRingBuf>) -> Option<RecordRoute<'a>> {
         let slice = reader.data_slice();
 
-        /* No more data means no time */
-        if !cursor.more() {
-            return None;
+        while cursor.more() {
+            let remaining = cursor.remaining();
+            if remaining < abi::Header::data_offset() as u64 {
+                // The record type cannot be determined from an incomplete
+                // header, so conservatively report possible lifecycle loss.
+                warn!("read_time: incomplete record header, discarding remaining bytes");
+                return Some(RecordRoute::MalformedKsymbol(remaining as u16));
+            }
+            let mut start = 0;
+            match reader.peek_header(cursor, slice, &mut start) {
+                Ok(header) => {
+                    if u64::from(header.size) > remaining {
+                        warn!(
+                            "read_time: record size={} exceeds remaining bytes={}, discarding",
+                            header.size, remaining
+                        );
+                        // The boundary is unknowable; discard only the bytes
+                        // published in this read cycle, never future writes.
+                        let skip = remaining as u16;
+                        return Some(RecordRoute::MalformedKsymbol(skip));
+                    }
+                    /* A valid record must be large enough to hold the header plus
+                     * the trailing id (and time, for non-sample records). If the
+                     * size is smaller we cannot safely decode time/id. */
+                    let min_size = abi::Header::data_offset() + 16;
+                    if (header.size as usize) < min_size {
+                        warn!(
+                            "read_time: invalid header size={}, skipping record",
+                            header.size
+                        );
+                        let skip = std::cmp::max(
+                            header.size as usize,
+                            abi::Header::data_offset(),
+                        ) as u16;
+                        if header.entry_type == abi::PERF_RECORD_KSYMBOL {
+                            return Some(RecordRoute::MalformedKsymbol(skip));
+                        }
+                        cursor.advance(skip);
+                        continue;
+                    }
+
+                    let id_offset: u16;
+                    let mut time_offset: Option<u16> = None;
+
+                    if header.entry_type == abi::PERF_RECORD_SAMPLE {
+                        /* Sample records have a static id offset only */
+                        id_offset = abi::Header::data_offset() as u16;
+                    } else {
+                        /* Non-Sample records have both static offsets */
+                        time_offset = Some(header.size - 16);
+                        id_offset = header.size - 8;
+                    }
+
+                    /* All cases require to fetch the id */
+                    let id = reader.peek_u64(
+                        cursor,
+                        id_offset as u64);
+
+                    /* Fetch the buffer; if we don't know this id, skip just this
+                     * record so we make forward progress without silently
+                     * consuming any subsequent records on this CPU. */
+                    let Some(buf) = ring_bufs.get(&id) else {
+                        warn!(
+                            "read_time: no ring buffer found for id={}, skipping record",
+                            id
+                        );
+                        if header.entry_type == abi::PERF_RECORD_KSYMBOL {
+                            return Some(RecordRoute::MalformedKsymbol(header.size));
+                        }
+                        cursor.advance(header.size);
+                        continue;
+                    };
+
+                    /* Time offset is not set, must be a sample */
+                    if time_offset.is_none() {
+                        /* Fetch per-buffer time offset */
+                        time_offset = Some(buf.sample_time_offset());
+                    }
+
+                    /* Peek time */
+                    let time = reader.peek_u64(
+                        cursor,
+                        time_offset.unwrap() as u64);
+
+                    /* Give back time and sample format to use */
+                    return Some(RecordRoute::Timed(time, buf));
+                },
+                Err(_) => return None,
+            }
         }
 
-        match reader.peek_header(
-            cursor,
-            slice,
-            &mut start) {
-            Ok(header) => {
-                /* A valid record must be large enough to hold the header plus
-                 * the trailing id (and time, for non-sample records). If the
-                 * size is smaller we cannot safely decode time/id; advance by
-                 * at least the header size so the ring drains and return None
-                 * so the caller can retry on the next pass. */
-                let min_size = abi::Header::data_offset() + 16;
-                if (header.size as usize) < min_size {
-                    warn!(
-                        "read_time: invalid header size={}, skipping record",
-                        header.size
-                    );
-                    let skip = std::cmp::max(
-                        header.size as usize,
-                        abi::Header::data_offset(),
-                    ) as u16;
-                    cursor.advance(skip);
-                    return None;
-                }
+        None
+    }
 
-                let id_offset: u16;
-                let mut time_offset: Option<u16> = None;
-
-                if header.entry_type == abi::PERF_RECORD_SAMPLE {
-                    /* Sample records have a static id offset only */
-                    id_offset = abi::Header::data_offset() as u16;
-                } else {
-                    /* Non-Sample records have both static offsets */
-                    time_offset = Some(header.size - 16);
-                    id_offset = header.size - 8;
-                }
-
-                /* All cases require to fetch the id */
-                let id = reader.peek_u64(
-                    cursor,
-                    id_offset as u64);
-
-                /* Fetch the buffer; if we don't know this id, skip just this
-                 * record so we make forward progress without silently
-                 * consuming any subsequent records on this CPU. */
-                let Some(buf) = ring_bufs.get(&id) else {
-                    warn!(
-                        "read_time: no ring buffer found for id={}, skipping record",
-                        id
-                    );
-                    cursor.advance(header.size);
-                    return None;
-                };
-
-                /* Time offset is not set, must be a sample */
-                if time_offset.is_none() {
-                    /* Fetch per-buffer time offset */
-                    time_offset = Some(buf.sample_time_offset());
-                }
-
-                /* Peek time */
-                let time = reader.peek_u64(
-                    cursor,
-                    time_offset.unwrap() as u64);
-
-                /* Give back time and sample format to use */
-                Some((time, buf))
-            },
-            Err(_) => None,
+    fn malformed_ksymbol<'a>(
+        cursor: &mut CpuRingCursor,
+        temp: &'a mut Vec<u8>,
+        skip: u16) -> PerfData<'a> {
+        cursor.advance(skip);
+        temp.clear();
+        // The routing error leaves no trustworthy format or timestamp. Pass a
+        // minimal invalid KSYMBOL to the session's existing loss callback.
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &[], temp);
+        PerfData {
+            ancillary: AncillaryData::default(),
+            raw_data: temp,
         }
     }
 
@@ -1086,34 +1302,46 @@ impl RingBufDataSource {
             let reader = &mut self.readers[i];
             let cursor = &mut self.cursors[i];
 
-            if let Some((time, _rb)) = Self::read_time(
-                reader,
-                cursor,
-                &self.ring_bufs) {
-                match oldest_time {
-                    Some(prev_time) => {
-                        if time < prev_time {
-                            next_time = oldest_time;
-                            oldest_time = Some(time);
-                            oldest_cpu = Some(i);
-                        } else {
-                            match next_time {
-                                Some(current_next_time) => {
-                                    if time < current_next_time {
+            let start = cursor.start();
+            let route = Self::read_time(reader, cursor, &self.ring_bufs);
+            if cursor.start() != start {
+                reader.end_reading(cursor);
+            }
+            match route {
+                Some(RecordRoute::MalformedKsymbol(_)) => {
+                    // Its timestamp is unknown, so report loss before any
+                    // further records and reselect after consuming it.
+                    oldest_cpu = Some(i);
+                    next_time = None;
+                    break;
+                },
+                Some(RecordRoute::Timed(time, _rb)) => {
+                    match oldest_time {
+                        Some(prev_time) => {
+                            if time < prev_time {
+                                next_time = oldest_time;
+                                oldest_time = Some(time);
+                                oldest_cpu = Some(i);
+                            } else {
+                                match next_time {
+                                    Some(current_next_time) => {
+                                        if time < current_next_time {
+                                            next_time = Some(time);
+                                        }
+                                    },
+                                    None => {
                                         next_time = Some(time);
                                     }
-                                },
-                                None => {
-                                    next_time = Some(time);
                                 }
                             }
+                        },
+                        None => {
+                            oldest_time = Some(time);
+                            oldest_cpu = Some(i);
                         }
-                    },
-                    None => {
-                        oldest_time = Some(time);
-                        oldest_cpu = Some(i);
-                    },
-                }
+                    }
+                },
+                None => {},
             }
         }
 
@@ -1128,6 +1356,10 @@ impl RingBufDataSource {
 }
 
 impl PerfDataSource for RingBufDataSource {
+    fn take_environment_fds(&mut self) -> Vec<File> {
+        std::mem::take(&mut self.environment_fds)
+    }
+
     fn enable(&mut self) -> IOResult<()> {
         self.enable()
     }
@@ -1143,11 +1375,51 @@ impl PerfDataSource for RingBufDataSource {
         }
     }
 
+    fn reclaim_optional_fds(&mut self) -> bool {
+        Self::reclaim_ksymbol_bufs(
+            &mut self.ring_bufs,
+            &mut self.ksymbol_buf_ids,
+            !self.recording_started,
+            "a BPF map")
+    }
+
+    fn has_system_wide_ksymbols(&self) -> bool {
+        self.system_wide_ksymbols &&
+            (self.target_pids.as_ref().map_or(true, |pids| pids.is_empty()) ||
+             !self.ksymbol_buf_ids.is_empty())
+    }
+
+    fn ksymbol_coverage_start(&self) -> Option<u64> {
+        self.ksymbol_coverage_start
+    }
+
+    fn ksymbol_losses(&self) -> IOResult<Option<bool>> {
+        let mut checked = false;
+        let mut unavailable = false;
+        let mut lost = false;
+        for rb in self.ring_bufs.values() {
+            if !rb.is_open() || rb.attributes.flags & FLAG_KSYMBOL == 0 {
+                continue;
+            }
+            if rb.attributes.has_read_format(abi::PERF_FORMAT_LOST) {
+                checked = true;
+                lost |= rb.read_counts()?.lost != 0;
+            } else {
+                unavailable = true;
+            }
+        }
+        Ok(if lost {
+            Some(true)
+        } else if checked && !unavailable {
+            Some(false)
+        } else {
+            None
+        })
+    }
+
     fn create_bpf_files(
         &mut self,
         event: Option<&Event>) -> IOResult<Vec<PerfDataFile>> {
-        let mut files = Vec::new();
-
         if let Some(bpf_builder) = self.bpf_builder.as_mut() {
             debug!("create_bpf_files: creating BPF event buffers");
 
@@ -1166,35 +1438,40 @@ impl PerfDataSource for RingBufDataSource {
                 }
             }
 
-            match &self.target_pids {
-                None => {
-                    Self::add_cpu_bufs(
-                        None,
-                        target_cpus,
-                        &self.leader_ids,
-                        &mut self.ring_bufs,
-                        &common,
-                        Some(&mut files))?;
-                },
-                Some(pids) => {
-                    for pid in pids {
+            let files = Self::add_required_bpf_bufs(
+                &mut self.ring_bufs,
+                &mut self.ksymbol_buf_ids,
+                !self.recording_started,
+                |ring_bufs, files| match &self.target_pids {
+                    None => {
                         Self::add_cpu_bufs(
-                            Some(*pid),
+                            None,
                             target_cpus,
                             &self.leader_ids,
-                            &mut self.ring_bufs,
+                            ring_bufs,
                             &common,
-                            Some(&mut files))?;
-                    }
-                },
-            }
+                            Some(files))
+                    },
+                    Some(pids) => {
+                        for pid in pids {
+                            Self::add_cpu_bufs(
+                                Some(*pid),
+                                target_cpus,
+                                &self.leader_ids,
+                                ring_bufs,
+                                &common,
+                                Some(&mut *files))?;
+                        }
+                        Ok(())
+                    },
+                })?;
 
             info!("BPF files created: file_count={}", files.len());
+            Ok(files)
         } else {
             warn!("create_bpf_files: no BPF builder configured");
+            Ok(Vec::new())
         }
-
-        Ok(files)
     }
 
     fn add_event(
@@ -1222,38 +1499,45 @@ impl PerfDataSource for RingBufDataSource {
                 .transpose()
                 .map_err(|_| io_error("Invalid perf filter string"))?;
 
-            /* Snapshot existing ring buf keys so we can find newly created ones */
-            let before: std::collections::HashSet<u64> = self.ring_bufs.keys().copied().collect();
-
             let result = (|| -> IOResult<()> {
-                match &self.target_pids {
-                    None => {
-                        Self::add_cpu_bufs(
-                            None,
-                            target_cpus,
-                            &self.leader_ids,
-                            &mut self.ring_bufs,
-                            &common,
-                            None)?;
-                    },
-                    Some(pids) => {
-                        for pid in pids {
+                let (before, ()) = Self::add_required_bufs(
+                    &mut self.ring_bufs,
+                    &mut self.ksymbol_buf_ids,
+                    !self.recording_started,
+                    "a tracepoint",
+                    |ring_bufs| match &self.target_pids {
+                        None => {
                             Self::add_cpu_bufs(
-                                Some(*pid),
+                                None,
                                 target_cpus,
                                 &self.leader_ids,
-                                &mut self.ring_bufs,
+                                ring_bufs,
                                 &common,
-                                None)?;
-                        }
-                    },
-                }
+                                None)
+                        },
+                        Some(pids) => {
+                            for pid in pids {
+                                Self::add_cpu_bufs(
+                                    Some(*pid),
+                                    target_cpus,
+                                    &self.leader_ids,
+                                    ring_bufs,
+                                    &common,
+                                    None)?;
+                            }
+                            Ok(())
+                        },
+                    })?;
 
                 if let Some(filter_cstr) = &filter_cstr {
-                    Self::set_new_bufs_filter(
+                    if let Err(err) = Self::set_new_bufs_filter(
                         &self.ring_bufs,
                         &before,
-                        |buf| buf.set_filter(filter_cstr))?;
+                        |buf| buf.set_filter(filter_cstr)) {
+                        // Do not leave partially configured, unfiltered tracepoint fds open.
+                        Self::remove_new_bufs(&mut self.ring_bufs, &before);
+                        return Err(err);
+                    }
 
                     debug!(
                         "add_event: perf filter applied, event_name={}, filter={:?}",
@@ -1265,11 +1549,7 @@ impl PerfDataSource for RingBufDataSource {
                 Ok(())
             })();
 
-            /* Close partially configured fds on failure. They are already connected
-             * to the tracepoint and would otherwise keep producing unfiltered samples. */
             if let Err(err) = result {
-                Self::remove_new_bufs(&mut self.ring_bufs, &before);
-
                 warn!(
                     "add_event: failed, new fds closed, event_name={}, event_id={}: {}",
                     event.name(),
@@ -1298,6 +1578,7 @@ impl PerfDataSource for RingBufDataSource {
             reader.begin_reading(cursor);
         }
 
+        self.reselect_buffer = false;
         self.find_current_buffer();
 
         trace!(
@@ -1309,6 +1590,9 @@ impl PerfDataSource for RingBufDataSource {
     fn read(
         &mut self,
         timeout: Duration) -> Option<PerfData<'_>> {
+        if self.reselect_buffer {
+            return None;
+        }
         /* Bail if we couldn't find a current buffer */
         if self.oldest_cpu.is_none() {
             if self.enabled {
@@ -1328,7 +1612,7 @@ impl PerfDataSource for RingBufDataSource {
             cursor,
             &self.ring_bufs) {
             /* We have some data/time left in this buffer */
-            Some((time, rb)) => {
+            Some(RecordRoute::Timed(time, rb)) => {
                 if let Some(next_time) = self.next_time {
                     /* If older than next oldest, stop */
                     if time > next_time {
@@ -1342,6 +1626,10 @@ impl PerfDataSource for RingBufDataSource {
 
                 /* Under limit, save off ancillary details */
                 ancillary = rb.ancillary();
+            },
+            Some(RecordRoute::MalformedKsymbol(skip)) => {
+                self.reselect_buffer = true;
+                return Some(Self::malformed_ksymbol(cursor, &mut self.temp, skip));
             },
             /* No data left, stop */
             None => {
@@ -1373,11 +1661,8 @@ impl PerfDataSource for RingBufDataSource {
 
     fn end_reading(&mut self) {
         if let Some(oldest_cpu) = self.oldest_cpu {
-            trace!("end_reading: completing read for cpu={}", oldest_cpu);
-
             let reader = &mut self.readers[oldest_cpu];
-            let cursor = &mut self.cursors[oldest_cpu];
-
+            let cursor = &self.cursors[oldest_cpu];
             reader.end_reading(cursor);
         }
     }
@@ -1428,7 +1713,10 @@ impl PerfDataSource for RingBufDataSource {
             reader,
             cursor,
             &self.ring_bufs) {
-            Some((_time, rb)) => rb.ancillary(),
+            Some(RecordRoute::Timed(_time, rb)) => rb.ancillary(),
+            Some(RecordRoute::MalformedKsymbol(skip)) => {
+                return Some(Self::malformed_ksymbol(cursor, &mut self.temp, skip));
+            },
             None => {
                 trace!("read_cpu: no data for cpu={}", ctx.cpu());
                 return None;
@@ -1505,6 +1793,10 @@ impl PerfDataSource for RingBufDataSource {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::os::fd::{IntoRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream as KsymbolUnixStream;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::io::Write;
@@ -1565,6 +1857,281 @@ mod tests {
             assert!(source.read(Duration::from_micros(900)).is_none());
         }
         assert!(start.elapsed() >= Duration::from_millis(3));
+    }
+
+    fn test_open_buf(attributes: Rc<perf_event_attr>) -> (CpuRingBuf, KsymbolUnixStream) {
+        let (descriptor, peer) = KsymbolUnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = CpuRingBuf::new(0, attributes);
+        buf.fd = Some(descriptor.into_raw_fd());
+        (buf, peer)
+    }
+
+    #[test]
+    fn environment_reservation_failure_closes_partial_reservation() {
+        let (descriptor, mut peer) = KsymbolUnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut descriptor = Some(File::from(OwnedFd::from(descriptor)));
+        let mut attempts = 0;
+        let result = RingBufDataSource::reserve_environment_fds(|| {
+            attempts += 1;
+            match descriptor.take() {
+                Some(file) => Ok(file),
+                None => Err(IOError::from_raw_os_error(libc::EMFILE)),
+            }
+        });
+
+        let error = result.unwrap_err();
+        assert_eq!(IOError::from_raw_os_error(libc::EMFILE).kind(), error.kind());
+        assert!(error.to_string().contains("reserve descriptors for startup process metadata"));
+        assert_eq!(2, attempts);
+        assert_eq!(0, peer.read(&mut [0]).unwrap());
+    }
+
+    #[test]
+    fn environment_reservation_is_released_by_capture_worker() {
+        let mut peers = Vec::new();
+        let fds = RingBufDataSource::reserve_environment_fds(|| {
+            let (descriptor, peer) = KsymbolUnixStream::pair()?;
+            peer.set_nonblocking(true)?;
+            peers.push(peer);
+            Ok(File::from(OwnedFd::from(descriptor)))
+        }).unwrap();
+        let mut source = RingBufDataSource::new(
+            1, Some(vec![-1]), None, None, None, None, None, None, None, None);
+        source.environment_fds = fds;
+        source.in_process_ring_buf = Some(InProcessRingBuf::new(1));
+        let mut session = PerfSession::new(Box::new(source));
+
+        for peer in &mut peers {
+            assert_eq!(std::io::ErrorKind::WouldBlock, peer.read(&mut [0]).unwrap_err().kind());
+        }
+        session.spawn_capture_environment().join().unwrap();
+        for peer in &mut peers {
+            assert_eq!(0, peer.read(&mut [0]).unwrap());
+        }
+    }
+
+    #[test]
+    fn environment_reservation_survives_required_fd_retry() {
+        let mut peers = Vec::new();
+        let fds = RingBufDataSource::reserve_environment_fds(|| {
+            let (descriptor, peer) = KsymbolUnixStream::pair()?;
+            peer.set_nonblocking(true)?;
+            peers.push(peer);
+            Ok(File::from(OwnedFd::from(descriptor)))
+        }).unwrap();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.environment_fds = fds;
+        let (optional, mut optional_peer) = test_open_buf(Rc::new(RingBufBuilder::common_attributes()));
+        source.ring_bufs.insert(1, optional);
+        source.ksymbol_buf_ids.insert(1);
+        let mut attempts = 0;
+        RingBufDataSource::add_required_bufs(
+            &mut source.ring_bufs, &mut source.ksymbol_buf_ids, true, "test required event",
+            |_| {
+                attempts += 1;
+                for peer in &mut peers {
+                    assert_eq!(std::io::ErrorKind::WouldBlock, peer.read(&mut [0]).unwrap_err().kind());
+                }
+                if attempts == 1 {
+                    Err(IOError::from_raw_os_error(libc::EMFILE))
+                } else {
+                    assert_eq!(0, optional_peer.read(&mut [0]).unwrap());
+                    Ok(())
+                }
+            }).unwrap();
+        assert_eq!(2, attempts);
+        drop(source.take_environment_fds());
+        for peer in &mut peers {
+            assert_eq!(0, peer.read(&mut [0]).unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "run separately with a low process-local RLIMIT_NOFILE"]
+    fn environment_reservation_under_real_fd_exhaustion() {
+        unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(0, libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit));
+            assert!(limit.rlim_cur <= 128, "run with ulimit -n 64");
+        }
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.environment_fds = RingBufDataSource::reserve_environment_fds(
+            || File::open("/dev/null")).unwrap();
+        let (optional, _peer) = test_open_buf(Rc::new(RingBufBuilder::common_attributes()));
+        source.ring_bufs.insert(1, optional);
+        source.ksymbol_buf_ids.insert(1);
+        let mut fillers = Vec::new();
+        loop {
+            match File::open("/dev/null") {
+                Ok(file) => fillers.push(file),
+                Err(err) => {
+                    assert_eq!(Some(libc::EMFILE), err.raw_os_error());
+                    break;
+                },
+            }
+        }
+
+        let mut attempts = 0;
+        let (_, required) = RingBufDataSource::add_required_bufs(
+            &mut source.ring_bufs, &mut source.ksymbol_buf_ids, true, "test required event",
+            |_| {
+                attempts += 1;
+                File::open("/dev/null")
+            }).unwrap();
+        assert_eq!(2, attempts);
+        assert_eq!(2, source.environment_fds.len());
+        assert_eq!(Some(libc::EMFILE), File::open("/dev/null").unwrap_err().raw_os_error());
+
+        drop(source.take_environment_fds());
+        let _proc = std::fs::read_dir("/proc").unwrap();
+        let _comm = File::open("/proc/self/comm").unwrap();
+        assert_eq!(Some(libc::EMFILE), File::open("/dev/null").unwrap_err().raw_os_error());
+        drop((required, fillers));
+    }
+
+    #[test]
+    fn failed_system_wide_ksymbol_setup_does_not_keep_partial_descriptors() {
+        let attributes = Rc::new(RingBufBuilder::common_attributes());
+        let mut ring_bufs = HashMap::new();
+        ring_bufs.insert(1, CpuRingBuf::new(0, attributes.clone()));
+        let mut ksymbol_buf_ids = HashSet::new();
+        let mut attempts = 0;
+
+        let available = RingBufDataSource::add_system_wide_ksymbol_bufs(
+            &mut ring_bufs, &mut ksymbol_buf_ids, |ring_bufs| {
+                attempts += 1;
+                ring_bufs.insert(2, CpuRingBuf::new(1, attributes));
+                Err(IOError::from_raw_os_error(libc::EACCES))
+            });
+
+        assert!(!available);
+        assert_eq!(1, attempts);
+        assert!(ring_bufs.contains_key(&1));
+        assert!(!ring_bufs.contains_key(&2));
+        assert!(ksymbol_buf_ids.is_empty());
+    }
+
+    #[test]
+    fn ksymbol_loss_counters_detect_terminal_loss() {
+        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records()
+            .with_lost_count().build();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let (buf, mut peer) = test_open_buf(lifecycle.attributes.clone());
+        source.ring_bufs.insert(1, buf);
+
+        for (count, expected) in [(0u64, false), (2, true)] {
+            peer.write_all(&0u64.to_ne_bytes()).unwrap();
+            peer.write_all(&1u64.to_ne_bytes()).unwrap();
+            peer.write_all(&count.to_ne_bytes()).unwrap();
+            assert_eq!(Some(expected), source.ksymbol_losses().unwrap());
+        }
+
+        let without_counter = RingBufBuilder::for_kernel().with_ksymbol_records().build();
+        let (buf, _peer) = test_open_buf(without_counter.attributes.clone());
+        source.ring_bufs.insert(2, buf);
+        peer.write_all(&[0; 24]).unwrap();
+        assert_eq!(None, source.ksymbol_losses().unwrap());
+    }
+
+    #[test]
+    fn ksymbol_loss_counter_rejects_short_reads() {
+        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records()
+            .with_lost_count().build();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let (buf, mut peer) = test_open_buf(lifecycle.attributes.clone());
+        source.ring_bufs.insert(1, buf);
+        peer.write_all(&[0; 16]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(source.ksymbol_losses().is_err());
+    }
+
+    #[test]
+    fn lifecycle_descriptors_bracket_sampling_descriptors() {
+        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records().build();
+        let sample = RingBufBuilder::for_profiling(100).build();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let mut peers = Vec::new();
+        for (id, attributes) in [
+            (1, lifecycle.attributes.clone()),
+            (2, sample.attributes.clone()),
+            (3, lifecycle.attributes.clone()),
+            (4, sample.attributes.clone()),
+        ] {
+            let (mut buf, peer) = test_open_buf(attributes);
+            buf.id = Some(id);
+            source.ring_bufs.insert(id, buf);
+            peers.push(peer);
+        }
+        source.leader_ids.insert(0, 1);
+        source.ksymbol_buf_ids.insert(3);
+        source.ring_bufs.insert(5, CpuRingBuf::new(0, lifecycle.attributes.clone()));
+
+        for enabling in [true, false] {
+            let mut ids = Vec::new();
+            source.control_ring_bufs(enabling, |buf| {
+                ids.push(buf.id.unwrap());
+                Ok(())
+            }).unwrap();
+            assert_eq!(4, ids.len());
+            let first: HashSet<_> = ids[..2].iter().copied().collect();
+            let second: HashSet<_> = ids[2..].iter().copied().collect();
+            if enabling {
+                assert_eq!(HashSet::from([1, 3]), first);
+                assert_eq!(HashSet::from([2, 4]), second);
+            } else {
+                assert_eq!(HashSet::from([2, 4]), first);
+                assert_eq!(HashSet::from([1, 3]), second);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_sampling_disable_keeps_lifecycle_descriptors_enabled() {
+        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records().build();
+        let sample = RingBufBuilder::for_profiling(100).build();
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let (mut lifecycle_buf, _lifecycle_peer) = test_open_buf(lifecycle.attributes.clone());
+        let (mut sample_buf, _sample_peer) = test_open_buf(sample.attributes.clone());
+        lifecycle_buf.id = Some(1);
+        sample_buf.id = Some(2);
+        source.ring_bufs.insert(1, lifecycle_buf);
+        source.ring_bufs.insert(2, sample_buf);
+        let mut attempted = Vec::new();
+        let result = source.control_ring_bufs(false, |buf| {
+            attempted.push(buf.id.unwrap());
+            Err(IOError::from_raw_os_error(libc::EIO))
+        });
+        assert_eq!(Some(libc::EIO), result.unwrap_err().raw_os_error());
+        assert_eq!(vec![2], attempted);
+    }
+
+    #[test]
+    fn snapshot_coverage_requires_system_wide_ksymbols_that_remain_open() {
+        let mut source = RingBufDataSource::new(
+            1, Some(vec![123]), None, None, None, None, None, None, None, None);
+        let (optional, _peer) = test_open_buf(Rc::new(RingBufBuilder::common_attributes()));
+        source.ring_bufs.insert(1, optional);
+        source.ksymbol_buf_ids.insert(1);
+
+        assert!(!source.has_system_wide_ksymbols());
+        source.system_wide_ksymbols = true;
+        assert!(source.has_system_wide_ksymbols());
+        assert!(source.reclaim_optional_fds());
+        assert!(!source.has_system_wide_ksymbols());
+
+        source.target_pids = None;
+        assert!(source.has_system_wide_ksymbols());
+        source.system_wide_ksymbols = false;
+        assert!(!source.has_system_wide_ksymbols());
     }
 
     #[test]
@@ -1662,6 +2229,408 @@ mod tests {
     }
 
     #[test]
+    fn tracepoint_fd_exhaustion_reclaims_optional_ksymbols_and_retries() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let mut ring_bufs = HashMap::new();
+        ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
+        let mut optional = CpuRingBuf::new(0, attrs.clone());
+        let (descriptor, mut peer) = KsymbolUnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        optional.fd = Some(descriptor.into_raw_fd());
+        ring_bufs.insert(2, optional);
+        let mut ksymbol_buf_ids = HashSet::from([2]);
+        let mut attempts = 0;
+
+        let (before, ()) = RingBufDataSource::add_required_bufs(
+            &mut ring_bufs,
+            &mut ksymbol_buf_ids,
+            true,
+            "a tracepoint",
+            |bufs| {
+                attempts += 1;
+                if attempts == 1 {
+                    bufs.insert(3, CpuRingBuf::new(0, attrs.clone()));
+                    return Err(IOError::from_raw_os_error(libc::EMFILE));
+                }
+                assert!(!bufs.contains_key(&3));
+                assert_eq!(0, peer.read(&mut [0u8; 1]).unwrap());
+                assert!(!bufs[&2].is_open());
+                bufs.insert(4, CpuRingBuf::new(0, attrs.clone()));
+                Ok(())
+            }).unwrap();
+
+        assert_eq!(2, attempts);
+        assert_eq!(HashSet::from([1, 2]), before);
+        assert_eq!(HashSet::from([1, 2, 4]), ring_bufs.keys().copied().collect());
+        assert!(ksymbol_buf_ids.is_empty());
+    }
+
+    #[test]
+    fn tracepoint_success_keeps_optional_ksymbols() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let mut ring_bufs = HashMap::new();
+        ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
+        let mut ksymbol_buf_ids = HashSet::from([1]);
+        let (before, ()) = RingBufDataSource::add_required_bufs(
+            &mut ring_bufs,
+            &mut ksymbol_buf_ids,
+            true,
+            "a tracepoint",
+            |bufs| {
+                bufs.insert(2, CpuRingBuf::new(0, attrs.clone()));
+                Ok(())
+            }).unwrap();
+        assert_eq!(HashSet::from([1]), before);
+        assert_eq!(HashSet::from([1]), ksymbol_buf_ids);
+        assert_eq!(HashSet::from([1, 2]), ring_bufs.keys().copied().collect());
+    }
+
+    #[test]
+    fn tracepoint_failure_keeps_optional_ksymbols_unless_fd_exhausted() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        for error in [libc::EINVAL, libc::EMFILE] {
+            let mut ring_bufs = HashMap::new();
+            ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
+            let mut ksymbol_buf_ids = if error == libc::EINVAL {
+                HashSet::from([1])
+            } else {
+                HashSet::new()
+            };
+            let original_ids = ksymbol_buf_ids.clone();
+            let mut attempts = 0;
+            let result = RingBufDataSource::add_required_bufs(
+                &mut ring_bufs,
+                &mut ksymbol_buf_ids,
+                true,
+                "a tracepoint",
+                |bufs| -> IOResult<()> {
+                    attempts += 1;
+                    bufs.insert(2, CpuRingBuf::new(0, attrs.clone()));
+                    Err(IOError::from_raw_os_error(error))
+                });
+            assert_eq!(Some(error), result.unwrap_err().raw_os_error());
+            assert_eq!(1, attempts);
+            assert_eq!(original_ids, ksymbol_buf_ids);
+            assert_eq!(HashSet::from([1]), ring_bufs.keys().copied().collect());
+        }
+    }
+
+    #[test]
+    fn tracepoint_retry_failure_closes_partial_buffers() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let mut ring_bufs = HashMap::new();
+        ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
+        let mut ksymbol_buf_ids = HashSet::from([1]);
+        let mut attempts = 0;
+        let result = RingBufDataSource::add_required_bufs(
+            &mut ring_bufs,
+            &mut ksymbol_buf_ids,
+            true,
+            "a tracepoint",
+            |bufs| -> IOResult<()> {
+                attempts += 1;
+                bufs.insert(2, CpuRingBuf::new(0, attrs.clone()));
+                Err(IOError::from_raw_os_error(if attempts == 1 {
+                    libc::ENFILE
+                } else {
+                    libc::EINVAL
+                }))
+            });
+        assert_eq!(Some(libc::EINVAL), result.unwrap_err().raw_os_error());
+        assert_eq!(2, attempts);
+        assert_eq!(HashSet::from([1]), ring_bufs.keys().copied().collect());
+        assert!(ksymbol_buf_ids.is_empty());
+    }
+
+    #[test]
+    fn tracepoint_fd_exhaustion_does_not_stop_active_lifecycle_capture() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let mut ring_bufs = HashMap::new();
+        ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
+        let mut ksymbol_buf_ids = HashSet::from([1]);
+        let mut attempts = 0;
+        let result = RingBufDataSource::add_required_bufs(
+            &mut ring_bufs,
+            &mut ksymbol_buf_ids,
+            false,
+            "a tracepoint",
+            |bufs| -> IOResult<()> {
+                attempts += 1;
+                bufs.insert(2, CpuRingBuf::new(0, attrs.clone()));
+                Err(IOError::from_raw_os_error(libc::EMFILE))
+            });
+        assert_eq!(Some(libc::EMFILE), result.unwrap_err().raw_os_error());
+        assert_eq!(1, attempts);
+        assert_eq!(HashSet::from([1]), ksymbol_buf_ids);
+        assert_eq!(HashSet::from([1]), ring_bufs.keys().copied().collect());
+    }
+
+    #[test]
+    fn bpf_buf_exhaustion_retries_without_stale_files() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let (optional1, mut optional1_peer) = test_open_buf(attrs.clone());
+        let (optional2, mut optional2_peer) = test_open_buf(attrs.clone());
+        let (partial, mut partial_peer) = test_open_buf(attrs.clone());
+        let (retry, mut retry_peer) = test_open_buf(attrs.clone());
+        let retry_fd = retry.fd.unwrap();
+        let mut partial = Some(partial);
+        let mut retry = Some(retry);
+        let mut ring_bufs = HashMap::from([
+            (1, CpuRingBuf::new(0, attrs)),
+            (2, optional1),
+            (3, optional2),
+        ]);
+        let mut ksymbol_buf_ids = HashSet::from([2, 3]);
+        let mut attempts = 0;
+
+        let files = RingBufDataSource::add_required_bpf_bufs(
+            &mut ring_bufs,
+            &mut ksymbol_buf_ids,
+            true,
+            |bufs, files| {
+                attempts += 1;
+                if attempts == 1 {
+                    let buf = partial.take().unwrap();
+                    files.push(PerfDataFile::new(4, buf.fd.unwrap()));
+                    bufs.insert(4, buf);
+                    return Err(IOError::from_raw_os_error(libc::EMFILE));
+                }
+
+                assert!(files.is_empty());
+                assert!(!bufs.contains_key(&4));
+                assert_eq!(0, partial_peer.read(&mut [0]).unwrap());
+                assert_eq!(0, optional1_peer.read(&mut [0]).unwrap());
+                assert_eq!(0, optional2_peer.read(&mut [0]).unwrap());
+                let buf = retry.take().unwrap();
+                files.push(PerfDataFile::new(5, buf.fd.unwrap()));
+                bufs.insert(5, buf);
+                Ok(())
+            }).unwrap();
+
+        assert_eq!(2, attempts);
+        assert_eq!(1, files.len());
+        assert_eq!((5, retry_fd), (files[0].id(), files[0].fd()));
+        assert!(ksymbol_buf_ids.is_empty());
+        assert_eq!(HashSet::from([1, 2, 3, 5]), ring_bufs.keys().copied().collect());
+        assert!(!ring_bufs[&2].is_open());
+        assert!(!ring_bufs[&3].is_open());
+        drop(ring_bufs);
+        assert_eq!(0, retry_peer.read(&mut [0]).unwrap());
+    }
+
+    #[test]
+    fn bpf_buf_retry_failure_rolls_back_both_attempts() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let (optional, mut optional_peer) = test_open_buf(attrs.clone());
+        let (first, mut first_peer) = test_open_buf(attrs.clone());
+        let (second, mut second_peer) = test_open_buf(attrs);
+        let mut first = Some(first);
+        let mut second = Some(second);
+        let mut ring_bufs = HashMap::from([(1, optional)]);
+        let mut ksymbol_buf_ids = HashSet::from([1]);
+        let mut attempts = 0;
+
+        let result = RingBufDataSource::add_required_bpf_bufs(
+            &mut ring_bufs,
+            &mut ksymbol_buf_ids,
+            true,
+            |bufs, files| {
+                attempts += 1;
+                assert!(files.is_empty());
+                let (id, buf, error) = if attempts == 1 {
+                    (2, first.take().unwrap(), libc::ENFILE)
+                } else {
+                    assert_eq!(0, first_peer.read(&mut [0]).unwrap());
+                    assert_eq!(0, optional_peer.read(&mut [0]).unwrap());
+                    (3, second.take().unwrap(), libc::EINVAL)
+                };
+                files.push(PerfDataFile::new(id, buf.fd.unwrap()));
+                bufs.insert(id, buf);
+                Err(IOError::from_raw_os_error(error))
+            });
+
+        assert_eq!(Some(libc::EINVAL), result.err().unwrap().raw_os_error());
+        assert_eq!(2, attempts);
+        assert_eq!(HashSet::from([1]), ring_bufs.keys().copied().collect());
+        assert!(ksymbol_buf_ids.is_empty());
+        assert_eq!(0, second_peer.read(&mut [0]).unwrap());
+    }
+
+    #[test]
+    fn bpf_buf_success_and_non_exhaustion_failure_preserve_symbols() {
+        for fail in [false, true] {
+            let attrs = Rc::new(RingBufBuilder::common_attributes());
+            let (optional, mut optional_peer) = test_open_buf(attrs.clone());
+            let (required, mut required_peer) = test_open_buf(attrs);
+            let required_fd = required.fd.unwrap();
+            let mut required = Some(required);
+            let mut ring_bufs = HashMap::from([(1, optional)]);
+            let mut ksymbol_buf_ids = HashSet::from([1]);
+            let mut attempts = 0;
+
+            let result = RingBufDataSource::add_required_bpf_bufs(
+                &mut ring_bufs,
+                &mut ksymbol_buf_ids,
+                true,
+                |bufs, files| {
+                    attempts += 1;
+                    let buf = required.take().unwrap();
+                    files.push(PerfDataFile::new(2, buf.fd.unwrap()));
+                    bufs.insert(2, buf);
+                    if fail {
+                        Err(IOError::from_raw_os_error(libc::EINVAL))
+                    } else {
+                        Ok(())
+                    }
+                });
+
+            assert_eq!(1, attempts);
+            assert_eq!(HashSet::from([1]), ksymbol_buf_ids);
+            assert_eq!(
+                std::io::ErrorKind::WouldBlock,
+                optional_peer.read(&mut [0]).unwrap_err().kind());
+            if fail {
+                assert_eq!(Some(libc::EINVAL), result.err().unwrap().raw_os_error());
+                assert_eq!(HashSet::from([1]), ring_bufs.keys().copied().collect());
+                assert_eq!(0, required_peer.read(&mut [0]).unwrap());
+            } else {
+                let files = result.unwrap();
+                assert_eq!(1, files.len());
+                assert_eq!((2, required_fd), (files[0].id(), files[0].fd()));
+                assert_eq!(HashSet::from([1, 2]), ring_bufs.keys().copied().collect());
+                drop(ring_bufs);
+                assert_eq!(0, required_peer.read(&mut [0]).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn bpf_map_open_exhaustion_reclaims_symbols_and_retries() {
+        for (error, retry_error) in [
+            (libc::EMFILE, None),
+            (libc::ENFILE, None),
+            (libc::EMFILE, Some(libc::EACCES)),
+        ] {
+            let attrs = Rc::new(RingBufBuilder::common_attributes());
+            let (optional, mut peer) = test_open_buf(attrs);
+            let mut source = RingBufDataSource::new(
+                1, None, None, None, None, None, None, None, None, None);
+            source.ring_bufs.insert(1, optional);
+            source.ksymbol_buf_ids.insert(1);
+            let mut attempts = 0;
+
+            let result = PerfSession::open_bpf_map_with_retry(&mut source, || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(IOError::from_raw_os_error(error))
+                } else {
+                    assert_eq!(0, peer.read(&mut [0]).unwrap());
+                    match retry_error {
+                        Some(error) => Err(IOError::from_raw_os_error(error)),
+                        None => Ok(42),
+                    }
+                }
+            });
+
+            match retry_error {
+                Some(error) => assert_eq!(Some(error), result.unwrap_err().raw_os_error()),
+                None => assert_eq!(42, result.unwrap()),
+            }
+            assert_eq!(2, attempts);
+            assert!(source.ksymbol_buf_ids.is_empty());
+            assert!(!source.ring_bufs[&1].is_open());
+        }
+    }
+
+    #[test]
+    fn bpf_map_open_success_and_other_errors_keep_symbols() {
+        for error in [None, Some(libc::EINVAL)] {
+            let attrs = Rc::new(RingBufBuilder::common_attributes());
+            let (optional, mut peer) = test_open_buf(attrs);
+            let mut source = RingBufDataSource::new(
+                1, None, None, None, None, None, None, None, None, None);
+            source.ring_bufs.insert(1, optional);
+            source.ksymbol_buf_ids.insert(1);
+            let mut attempts = 0;
+
+            let result = PerfSession::open_bpf_map_with_retry(&mut source, || {
+                attempts += 1;
+                match error {
+                    Some(error) => Err(IOError::from_raw_os_error(error)),
+                    None => Ok(42),
+                }
+            });
+
+            match error {
+                Some(error) => assert_eq!(Some(error), result.unwrap_err().raw_os_error()),
+                None => assert_eq!(42, result.unwrap()),
+            }
+            assert_eq!(1, attempts);
+            assert_eq!(HashSet::from([1]), source.ksymbol_buf_ids);
+            assert_eq!(
+                std::io::ErrorKind::WouldBlock,
+                peer.read(&mut [0]).unwrap_err().kind());
+        }
+    }
+
+    #[test]
+    fn bpf_exhaustion_never_reclaims_symbols_after_recording_starts() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.ring_bufs.insert(1, CpuRingBuf::new(0, attrs.clone()));
+        source.ksymbol_buf_ids.insert(1);
+        source.enable().unwrap();
+
+        for disabled in [false, true] {
+            if disabled {
+                source.disable().unwrap();
+            }
+            let mut map_attempts = 0;
+            let result = PerfSession::open_bpf_map_with_retry(&mut source, || {
+                map_attempts += 1;
+                Err(IOError::from_raw_os_error(libc::EMFILE))
+            });
+            assert_eq!(Some(libc::EMFILE), result.unwrap_err().raw_os_error());
+            assert_eq!(1, map_attempts);
+
+            let mut buf_attempts = 0;
+            let result = RingBufDataSource::add_required_bpf_bufs(
+                &mut source.ring_bufs,
+                &mut source.ksymbol_buf_ids,
+                !source.recording_started,
+                |bufs, files| {
+                    buf_attempts += 1;
+                    bufs.insert(2, CpuRingBuf::new(0, attrs.clone()));
+                    files.push(PerfDataFile::new(2, 123));
+                    Err(IOError::from_raw_os_error(libc::ENFILE))
+                });
+            assert_eq!(Some(libc::ENFILE), result.err().unwrap().raw_os_error());
+            assert_eq!(1, buf_attempts);
+            assert_eq!(HashSet::from([1]), source.ksymbol_buf_ids);
+            assert_eq!(HashSet::from([1]), source.ring_bufs.keys().copied().collect());
+        }
+    }
+
+    #[test]
+    fn failed_enable_does_not_allow_symbol_reclamation() {
+        let attrs = Rc::new(RingBufBuilder::common_attributes());
+        let (optional, mut peer) = test_open_buf(attrs);
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.ring_bufs.insert(1, optional);
+        source.ksymbol_buf_ids.insert(1);
+
+        assert!(source.enable().is_err());
+        assert!(!source.enabled);
+        assert!(!source.reclaim_optional_fds());
+        assert_eq!(HashSet::from([1]), source.ksymbol_buf_ids);
+        assert_eq!(
+            std::io::ErrorKind::WouldBlock,
+            peer.read(&mut [0]).unwrap_err().kind());
+    }
+
+    #[test]
     #[ignore]
     fn add_event_filter_failure_closes_new_fds() {
         let tracefs = crate::tracefs::TraceFS::open().unwrap();
@@ -1678,7 +2647,7 @@ mod tests {
             None,
             None);
 
-        source.build().unwrap();
+        source.build(false).unwrap();
 
         let base = source.ring_bufs.len();
 
@@ -1724,23 +2693,202 @@ mod tests {
         let common_attrs = std::rc::Rc::new(RingBufBuilder::common_attributes());
         ring_bufs.insert(known_id, CpuRingBuf::new(0, common_attrs));
 
-        /* First call: encounters the unknown id, advances past just that one
-         * record and returns None so the caller can retry. */
-        let first = RingBufDataSource::read_time(
+        /* The unknown record is skipped and the following one remains readable. */
+        let Some(RecordRoute::Timed(time, _buf)) = RingBufDataSource::read_time(
             &reader,
             &mut cursor,
-            &ring_bufs);
-        assert!(first.is_none());
-        assert_eq!(24, cursor.start());
-
-        /* Second call: now positioned on the known record, returns its time. */
-        let (time, _buf) = RingBufDataSource::read_time(
-            &reader,
-            &mut cursor,
-            &ring_bufs).unwrap();
+            &ring_bufs) else {
+                panic!("expected the known record");
+            };
 
         assert_eq!(known_time, time);
         assert_eq!(24, cursor.start());
+    }
+
+    fn test_ksymbol_record(time: u64, id: u64, name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x1000u64.to_ne_bytes());
+        payload.extend_from_slice(&64u32.to_ne_bytes());
+        payload.extend_from_slice(&abi::PERF_RECORD_KSYMBOL_TYPE_BPF.to_ne_bytes());
+        payload.extend_from_slice(&0u16.to_ne_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        payload.resize(abi::align_to_perf_record(payload.len()), 0);
+        payload.extend_from_slice(&0u64.to_ne_bytes()); // pid and tid
+        payload.extend_from_slice(&time.to_ne_bytes());
+        payload.extend_from_slice(&id.to_ne_bytes());
+        let mut record = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+        record
+    }
+
+    fn malformed_ksymbol_ring_drain(per_cpu: bool) {
+        let mut ring0 = InProcessRingBuf::new(1);
+        let mut ring1 = InProcessRingBuf::new(1);
+        let mut ring2 = InProcessRingBuf::new(1);
+        let mut writer0 = ring0.writer();
+        let mut writer1 = ring1.writer();
+        let mut writer2 = ring2.writer();
+        let mut short = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &[], &mut short);
+        writer0.write(&short);
+        let mut invalid_size = short.clone();
+        invalid_size[6..8].copy_from_slice(&0u16.to_ne_bytes());
+        writer0.write(&invalid_size);
+        writer0.write(&test_ksymbol_record(5, 99, "unknown"));
+        let mut unknown_other = Vec::new();
+        let mut trailer = Vec::new();
+        trailer.extend_from_slice(&10u64.to_ne_bytes());
+        trailer.extend_from_slice(&99u64.to_ne_bytes());
+        abi::Header::write(1024, 0, &trailer, &mut unknown_other);
+        writer0.write(&unknown_other);
+        writer2.write(&unknown_other);
+        writer0.write(&test_ksymbol_record(20, 7, "cpu0"));
+        writer0.write(&short);
+        writer1.write(&test_ksymbol_record(10, 7, "cpu1"));
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.readers.push(ring0.create_reader());
+        source.readers.push(ring1.create_reader());
+        source.readers.push(ring2.create_reader());
+        source.cursors.resize_with(3, CpuRingCursor::default);
+        source.cpu_to_reader_index = vec![Some(0), Some(1), Some(2)];
+        source.ring_bufs.insert(
+            7, CpuRingBuf::new(0, Rc::new(RingBufBuilder::common_attributes())));
+
+        let mut session = PerfSession::new(Box::new(source));
+        session.set_read_timeout(Duration::ZERO);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let malformed_seen = seen.clone();
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            malformed_seen.borrow_mut().push("malformed".to_string());
+            Ok(())
+        });
+        let known_seen = seen.clone();
+        let event = session.ksymbol_event();
+        let name = event.format().get_field_ref_unchecked("name[]");
+        event.add_callback(move |data| {
+            known_seen.borrow_mut().push(
+                data.format().get_str(name, data.event_data())?.to_string());
+            Ok(())
+        });
+
+        if per_cpu {
+            session.parse_for_cpu(0).unwrap();
+            session.parse_for_cpu(1).unwrap();
+            session.parse_for_cpu(2).unwrap();
+            session.parse_for_cpu(0).unwrap();
+        } else {
+            session.parse_all().unwrap();
+            session.parse_all().unwrap();
+        }
+
+        let expected = if per_cpu {
+            vec!["malformed", "malformed", "malformed", "cpu0", "malformed", "cpu1"]
+        } else {
+            vec!["malformed", "malformed", "malformed", "cpu1", "cpu0", "malformed"]
+        };
+        assert_eq!(*seen.borrow(), expected);
+        drop(session);
+        for ring in [&mut ring0, &mut ring1, &mut ring2] {
+            let reader = ring.create_reader();
+            let mut cursor = CpuRingCursor::default();
+            reader.begin_reading(&mut cursor);
+            assert!(!cursor.more());
+        }
+    }
+
+    #[test]
+    fn malformed_ksymbols_reach_session_in_merged_ring_drain() {
+        malformed_ksymbol_ring_drain(false);
+    }
+
+    #[test]
+    fn malformed_ksymbols_reach_session_in_per_cpu_ring_drain() {
+        malformed_ksymbol_ring_drain(true);
+    }
+
+    fn truncated_record_ring_drain(per_cpu: bool, partial_header: bool, entry_type: u32) {
+        let mut ring = InProcessRingBuf::new(1);
+        let mut writer = ring.writer();
+        let mut oversized = Vec::new();
+        abi::Header::write(entry_type, 0, &[], &mut oversized);
+        oversized[6..8].copy_from_slice(&64u16.to_ne_bytes());
+        let committed_len = if partial_header {
+            writer.write_raw(&oversized[..4], 4);
+            4
+        } else {
+            writer.write(&oversized);
+            oversized.len()
+        };
+
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.readers.push(ring.create_reader());
+        source.cursors.push(CpuRingCursor::default());
+        source.cpu_to_reader_index = vec![Some(0)];
+        source.ring_bufs.insert(
+            7, CpuRingBuf::new(0, Rc::new(RingBufBuilder::common_attributes())));
+
+        let mut session = PerfSession::new(Box::new(source));
+        session.set_read_timeout(Duration::ZERO);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let malformed_seen = seen.clone();
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            malformed_seen.borrow_mut().push("malformed".to_string());
+            Ok(())
+        });
+        let known_seen = seen.clone();
+        let event = session.ksymbol_event();
+        let name = event.format().get_field_ref_unchecked("name[]");
+        event.add_callback(move |data| {
+            known_seen.borrow_mut().push(
+                data.format().get_str(name, data.event_data())?.to_string());
+            Ok(())
+        });
+
+        let drain = |session: &mut PerfSession| {
+            if per_cpu {
+                session.parse_for_cpu(0).unwrap();
+            } else {
+                session.parse_all().unwrap();
+            }
+        };
+        drain(&mut session);
+        assert_eq!(*seen.borrow(), vec!["malformed"]);
+        let reader = ring.create_reader();
+        let mut cursor = CpuRingCursor::default();
+        reader.begin_reading(&mut cursor);
+        assert_eq!(cursor.start(), committed_len as u64);
+        assert!(!cursor.more());
+
+        writer.write(&test_ksymbol_record(20, 7, "later"));
+        drain(&mut session);
+        drain(&mut session);
+        assert_eq!(*seen.borrow(), vec!["malformed", "later"]);
+    }
+
+    #[test]
+    fn oversized_ksymbol_does_not_skip_later_merged_data() {
+        truncated_record_ring_drain(false, false, abi::PERF_RECORD_KSYMBOL);
+    }
+
+    #[test]
+    fn oversized_ksymbol_does_not_skip_later_per_cpu_data() {
+        truncated_record_ring_drain(true, false, abi::PERF_RECORD_KSYMBOL);
+    }
+
+    #[test]
+    fn partial_header_does_not_skip_later_merged_data() {
+        truncated_record_ring_drain(false, true, abi::PERF_RECORD_KSYMBOL);
+    }
+
+    #[test]
+    fn oversized_other_record_reports_possible_lifecycle_loss() {
+        for per_cpu in [false, true] {
+            truncated_record_ring_drain(per_cpu, false, abi::PERF_RECORD_SAMPLE);
+        }
     }
 
     #[test]
