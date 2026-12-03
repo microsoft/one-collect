@@ -8,6 +8,11 @@ use tracing::{debug, info, trace, warn};
 
 use super::*;
 
+// Required for cargo doc on Windows.
+#[cfg(target_os = "windows")]
+#[allow(non_camel_case_types)]
+struct pollfd {}
+
 type BoxedBuilderHook = Box<dyn FnOnce(&mut RingBufSessionBuilder)>;
 type BoxedSessionHook = Box<dyn FnOnce(&mut PerfSession)>;
 
@@ -533,8 +538,6 @@ pub struct RingBufDataSource {
     next_time: Option<u64>,
     oldest_cpu: Option<usize>,
     cpu_to_reader_index: Vec<Option<usize>>,
-    // Windows rustdoc includes this module without the Linux libc dependency.
-    #[cfg(target_os = "linux")]
     wait_fds: Vec<pollfd>,
     in_process_ring_buf: Option<InProcessRingBuf>,
 }
@@ -570,7 +573,6 @@ impl RingBufDataSource {
             next_time: None,
             oldest_cpu: None,
             cpu_to_reader_index: Vec::new(),
-            #[cfg(target_os = "linux")]
             wait_fds: Vec::new(),
             enabled: false,
             in_process_ring_buf: None,
