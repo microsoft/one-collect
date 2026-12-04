@@ -34,7 +34,8 @@
 //! 2. Classic (MOF/WBEM) events are rejected as `Unsupported`.
 //! 3. An EventSource in-band manifest chunk (`Id 0xFFFE`, `Opcode 0xFE`,
 //!    `Task 0xFFFE`) is consumed as schema metadata and reported as
-//!    [`TdhDecodeError::InbandManifest`]; it never reaches TDH.
+//!    [`TdhDecodeError::InbandManifest`]; it never reaches TDH. CLR provider
+//!    chunks are ignored so CLR events use the OS-registered manifest.
 //! 4. An event defined by the in-band manifest its own process sent is
 //!    decoded from that manifest.
 //! 5. Anything else takes the OS-registered manifest path.
@@ -96,14 +97,15 @@
 //! used only for the process that sent it, where it takes precedence over an
 //! OS-registered manifest; any process can write manifest chunks under any
 //! provider GUID, so events from other processes take the OS-registered path.
-//! Ingestion problems never fail the stream; they are counted in
-//! [`TdhDecoder::inband_manifest_stats`].
+//! Ingestion problems never fail the stream; they are logged and counted
+//! internally.
 //!
 //! Enum fields narrower than 32 bits are read as 4 bytes, the layout
 //! `EventSource`'s `WriteEvent` overloads produce.  A provider that writes
 //! one at its declared width through `WriteEventCore` is decoded incorrectly
 //! from that field on, because the manifest doesn't record how an event was
-//! written.
+//! written. The CLR provider writes narrow enums at their declared width,
+//! so its in-band manifest is ignored in favor of its OS-registered manifest.
 
 use super::abi::{EVENT_HEADER_EXT_TYPE_PROV_TRAITS, EVENT_RECORD, EventRecordExt};
 use super::eventsource::{self, InbandManifestStore, ManifestId};
@@ -186,6 +188,8 @@ const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = 0x0020;
 /// events from one provider would collapse onto the same `ManifestEventKey`.
 const EVENT_HEADER_FLAG_CLASSIC_HEADER: u16 = 0x0100;
 
+const CLR_PROVIDER_GUID: Guid = Guid::from_u128(0xe13c0d23_ccbc_4e12_931b_d9cc2eee27e4);
+
 // Aliases for PROPERTY_FLAGS constants (i32 in windows-sys) to keep
 // call-site flag checks concise.
 const PROPERTY_STRUCT: i32       = PropertyStruct;
@@ -226,9 +230,9 @@ pub enum TdhDecodeError {
     ///
     /// Returned for every such event, whether or not the chunk was
     /// accepted, so consumers can drop all manifest metadata with one rule.
-    /// Ingestion problems are reported via
-    /// [`TdhDecoder::inband_manifest_stats`].  Diagnostic consumers still
-    /// hold the raw `EVENT_RECORD` and may forward it.
+    /// CLR provider chunks are ignored. Ingestion problems are logged and
+    /// counted internally. Diagnostic consumers still hold the raw
+    /// `EVENT_RECORD` and may forward it.
     InbandManifest,
 }
 
@@ -262,11 +266,9 @@ pub enum SchemaSourceKind {
 
 /// Cumulative counters for EventSource in-band manifest ingestion.
 ///
-/// Obtained from [`TdhDecoder::inband_manifest_stats`].  All counters only
-/// ever increase, so consumers can publish deltas between snapshots.
+/// All counters only ever increase.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct InbandManifestStats {
+pub(crate) struct InbandManifestStats {
     /// Manifest chunk events seen (accepted or not).
     pub chunks: u64,
     /// Manifests fully reassembled from chunks.
@@ -681,7 +683,8 @@ impl TdhDecoder {
     }
 
     /// Returns cumulative EventSource in-band manifest ingestion counters.
-    pub fn inband_manifest_stats(&self) -> InbandManifestStats {
+    #[cfg(test)]
+    fn inband_manifest_stats(&self) -> InbandManifestStats {
         self.inband.stats()
     }
 
@@ -737,7 +740,11 @@ impl TdhDecoder {
                 let provider = record.provider_guid();
 
                 if eventsource::is_manifest_descriptor(desc.Id, desc.Opcode, desc.Task) {
-                    self.ingest_manifest_chunk(record, provider);
+                    // CLR writes narrow enums at their declared width, unlike
+                    // EventSource's widening. Use its registered manifest.
+                    if provider != CLR_PROVIDER_GUID {
+                        self.ingest_manifest_chunk(record, provider);
+                    }
                     return Err(TdhDecodeError::InbandManifest);
                 }
 
@@ -2672,6 +2679,36 @@ mod tests {
         let mut out: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
         out.extend_from_slice(&[0, 0]);
         out
+    }
+
+    #[test]
+    fn clr_inband_manifest_is_ignored_and_registered_schema_is_used() {
+        let mut decoder = TdhDecoder::new();
+        let xml = br#"<events>
+            <provider name="Microsoft-Windows-DotNETRuntime"
+                guid="{E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4}">
+                <events><event value="1" symbol="InbandEvent"/></events>
+            </provider>
+        </events>"#;
+        feed_manifest(&mut decoder, CLR_PROVIDER_GUID, 10, xml, 2);
+
+        assert_eq!(decoder.inband_manifest_stats(), InbandManifestStats::default());
+        assert!(!decoder.inband.has_partials());
+        assert_eq!(decoder.inband.resolve(CLR_PROVIDER_GUID, 10, 1, 0, 0), None);
+
+        let key = ManifestEventKey { provider: CLR_PROVIDER_GUID, id: 1, version: 0 };
+        decoder.cache.insert(SchemaSource::Manifest(key), false, CachedSchema {
+            event_name: "RegisteredEvent".to_string(),
+            provider_name: None,
+            format: Arc::new(EventFormat::new()),
+            schema_id: SchemaId(42),
+            source: SchemaSourceKind::RegisteredManifest,
+        });
+        let record = es_record(CLR_PROVIDER_GUID, 10, (1, 0, 0, 0), &[]);
+        let event = decoder.decode(&record).expect("registered schema decode");
+        assert_eq!(event.source, SchemaSourceKind::RegisteredManifest);
+        assert_eq!(event.event_name, Some("RegisteredEvent"));
+        assert_eq!(event.schema_id, SchemaId(42));
     }
 
     #[test]

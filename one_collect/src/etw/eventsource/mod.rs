@@ -112,6 +112,7 @@ pub(crate) struct InbandManifestStore {
 }
 
 impl InbandManifestStore {
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> InbandManifestStats {
         self.stats
     }
