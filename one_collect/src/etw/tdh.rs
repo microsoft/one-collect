@@ -53,10 +53,11 @@
 //! ## Scope
 //!
 //! - **Supported**: TraceLogging, TraceLoggingDynamic, OS-registered
-//!   manifest, and .NET `EventSource` in-band manifest events; nested struct
-//!   fields (flattened with dot-notation names), basic scalar and string
-//!   property types, EventSource `byte[]` (u32-length-prefixed blobs),
-//!   32-bit and 64-bit event payloads.
+//!   manifest, and .NET `EventSource` in-band manifest events; basic scalar
+//!   and string property types, EventSource `byte[]` (u32-length-prefixed
+//!   blobs), 32-bit and 64-bit event payloads.  Nested struct fields are
+//!   flattened with dot-notation names for TraceLogging and OS-registered
+//!   manifests, but not for in-band manifests (see below).
 //!
 //! - **Not supported**: classic (MOF/WBEM) and WPP events (fast-rejected /
 //!   returned as `Unsupported`).
@@ -66,12 +67,13 @@
 //!   by another property (except the EventSource `byte[]` length in in-band
 //!   manifests).
 //!
-//! Unsupported arrays, including struct arrays, and all following fields
-//! are represented by zero-sized [`LocationType::Static`] slots that expose
-//! no data. Fields preceding the array remain readable, including strings
-//! and flattened struct members. Trailing field names and types are retained,
-//! but their byte locations cannot be resolved. This policy also applies to
-//! arrays with zero or one element.
+//! Unsupported arrays (including struct arrays) and `<struct>` fields in
+//! in-band manifests, along with every field after them, are represented by
+//! zero-sized [`LocationType::Static`] slots that expose no data. Fields
+//! preceding them remain readable, including strings and flattened struct
+//! members. Trailing field names and types are retained, but their byte
+//! locations cannot be resolved. This policy also applies to arrays with zero
+//! or one element.
 //!
 //! ## OS-registered manifests
 //!
@@ -279,17 +281,19 @@ pub(crate) struct InbandManifestStats {
     /// Chunks with an invalid envelope (bad magic, format, version, range).
     pub envelope_errors: u64,
     /// Reassembled manifests rejected as malformed XML, non-UTF-8, over a
-    /// limit, or not matching the emitting provider GUID.
+    /// limit, not matching the emitting provider GUID, or declaring events
+    /// none of which resolve.
     pub xml_errors: u64,
     /// Chunks discarded because they belong to an emission older than the
-    /// one their stream is assembling: written before its chunk 0, or held
-    /// by a partial that a newer emission replaced.
+    /// one their stream is assembling: written before its chunk 0 or another
+    /// lower-numbered chunk, or held by a partial that a newer emission
+    /// replaced.
     pub stale_chunks: u64,
     /// Chunks rejected because their manifest would exceed the size or
     /// chunk-count limits.
     pub oversized_chunks: u64,
-    /// Complete manifests ignored because their process had already bound a
-    /// manifest emitted later (ETW delivered the older emission last).
+    /// Complete manifests not bound because their process had already bound
+    /// a manifest emitted later (ETW delivered the older emission last).
     pub stale_manifests: u64,
     /// Partial manifests abandoned: replaced by a newer emission, rejected,
     /// expired, or evicted.  Chunks still waiting for chunk 0 when their

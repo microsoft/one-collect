@@ -25,9 +25,13 @@
 //! EventSource's final re-send can't replace its successor's manifest even
 //! if ETW delivers it last.  When the binding moves to a different manifest,
 //! the process's events written before that emission aren't decoded with
-//! the new one, since its previous EventSource wrote them.  Manifests are
-//! interned by content, so identical manifests (the common case) share one
-//! [`ManifestId`] and one set of cached schemas.
+//! the new one, since its previous EventSource wrote them.  A process's
+//! first manifest also applies to its earlier events until ETW delivers an
+//! older emission of a different manifest; after that, events written before
+//! the bound manifest's first known emission after the older one aren't
+//! decoded with it.  Manifests are interned by content, so identical
+//! manifests (the common case) share one [`ManifestId`] and one set of
+//! cached schemas.
 //!
 //! [`TdhDecoder`]: crate::etw::tdh::TdhDecoder
 
@@ -88,9 +92,13 @@ struct Binding {
     /// process.  A manifest emitted earlier never replaces the binding, even
     /// if it finishes assembling later.
     emitted_at: i64,
-    /// ETW timestamp from which `manifest` applies: the emission that
+    /// ETW timestamp of the emission that bound `manifest`.
+    bound_at: i64,
+    /// ETW timestamp from which `manifest` applies: `bound_at` if it
     /// replaced a different manifest, or `i64::MIN` for the process's first
-    /// manifest.  Identical re-sends don't move it.
+    /// manifest.  Identical re-sends don't move it.  When an older emission
+    /// of a different manifest arrives late, it moves to the first emission
+    /// of `manifest` known to follow that one.
     effective_at: i64,
 }
 
@@ -220,7 +228,16 @@ impl InbandManifestStore {
     fn install(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, emitted_at: i64) {
         // An emission older than the process's bound one finished late
         // (ETW delivered its chunks after the newer emission's).
-        if self.by_process.get(&(provider, pid)).is_some_and(|b| b.emitted_at > emitted_at) {
+        if let Some(binding) = self.by_process
+            .get_mut(&(provider, pid))
+            .filter(|b| b.emitted_at > emitted_at)
+        {
+            // A different manifest was in use when it was emitted, so the
+            // bound one applies only from its first known emission after that.
+            if self.manifests.get(&binding.manifest).is_some_and(|m| *m.bytes != *bytes) {
+                let after = if emitted_at < binding.bound_at { binding.bound_at } else { binding.emitted_at };
+                binding.effective_at = binding.effective_at.max(after);
+            }
             self.stats.stale_manifests += 1;
             debug!(pid, "older EventSource manifest emission ignored");
             return;
@@ -300,6 +317,7 @@ impl InbandManifestStore {
                 binding.manifest = id;
                 binding.last_used = tick;
                 binding.emitted_at = emitted_at;
+                binding.bound_at = emitted_at;
                 binding.effective_at = emitted_at;
                 Some(old)
             }
@@ -308,6 +326,7 @@ impl InbandManifestStore {
                     manifest: id,
                     last_used: tick,
                     emitted_at,
+                    bound_at: emitted_at,
                     effective_at: i64::MIN,
                 });
                 None
@@ -567,10 +586,12 @@ mod tests {
         install_single_chunk(&mut store, TEST_PROVIDER, 1, &variant_manifest("good"));
         install_single_chunk(&mut store, TEST_PROVIDER, 1, "<events><provider");
         install_single_chunk(&mut store, TEST_PROVIDER, 1, &variant_manifest("x").replace("369e340b", "469e340b"));
+        // Its only event references a missing template.
+        install_single_chunk(&mut store, TEST_PROVIDER, 1, &variant_manifest("x").replace(r#"template="T""#, r#"template="Missing""#));
 
         let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
         assert_eq!(field_name(&store, id), "good");
-        assert_eq!(store.stats().xml_errors, 2);
+        assert_eq!(store.stats().xml_errors, 3);
     }
 
     #[test]
@@ -654,6 +675,44 @@ mod tests {
         emit(&mut store, &variant_manifest("new"), 30);
         assert_eq!(resolve_at(&mut store, 25), Some(new));
         assert_eq!(resolve_at(&mut store, 15), None);
+
+        // Neither does a late, different manifest written before the
+        // replacement.
+        emit(&mut store, &variant_manifest("older"), 15);
+        assert_eq!(resolve_at(&mut store, 25), Some(new));
+    }
+
+    #[test]
+    fn late_older_manifest_limits_the_first_binding_to_later_events() {
+        let mut store = InbandManifestStore::default();
+        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
+            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
+        };
+        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
+
+        // B (written at 20) completes first and is re-sent at 30.  As the
+        // process's first manifest, it applies to earlier events.
+        emit(&mut store, &variant_manifest("new"), 20);
+        emit(&mut store, &variant_manifest("new"), 30);
+        let new = resolve_at(&mut store, 15).expect("first manifest applies to earlier events");
+
+        // A late, older emission of the same manifest changes nothing.
+        emit(&mut store, &variant_manifest("new"), 5);
+        assert_eq!(resolve_at(&mut store, 15), Some(new));
+
+        // A different manifest written at 10: events written before B's
+        // emission at 20 may have used its layout.
+        emit(&mut store, &variant_manifest("old"), 10);
+        assert_eq!(resolve_at(&mut store, 15), None);
+        assert_eq!(resolve_at(&mut store, 20), Some(new));
+
+        // One written at 25, between B's emissions: B applies from 30.
+        emit(&mut store, &variant_manifest("other"), 25);
+        assert_eq!(resolve_at(&mut store, 27), None);
+        assert_eq!(resolve_at(&mut store, 30), Some(new));
+
+        assert_eq!(store.stats().stale_manifests, 3);
+        assert_eq!(store.stats().manifests_interned, 1, "older manifests aren't parsed");
     }
 
     #[test]

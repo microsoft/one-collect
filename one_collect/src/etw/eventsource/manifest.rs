@@ -11,7 +11,9 @@
 //! raw (consistent with the OS-registered manifest path).
 //!
 //! References are resolved after a single streaming pass, so element order
-//! within the manifest does not matter.
+//! within the manifest does not matter.  An event without a parseable
+//! `value` or `version`, or whose template is missing, is skipped; a manifest
+//! that declares events but resolves none of them is rejected.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -105,6 +107,8 @@ pub(crate) enum ManifestError {
     NoMatchingProvider,
     /// A count or length limit was exceeded.
     TooLarge(&'static str),
+    /// Events are declared, but none of them can be resolved.
+    NoResolvableEvents,
 }
 
 impl std::fmt::Display for ManifestError {
@@ -114,6 +118,7 @@ impl std::fmt::Display for ManifestError {
             Self::Xml(e) => write!(f, "malformed manifest XML: {e}"),
             Self::NoMatchingProvider => write!(f, "manifest has no provider matching the emitting provider GUID"),
             Self::TooLarge(what) => write!(f, "manifest limit exceeded: {what}"),
+            Self::NoResolvableEvents => write!(f, "manifest declares events but none can be resolved"),
         }
     }
 }
@@ -346,6 +351,7 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
     let mut in_matching_provider = false;
 
     let mut raw_events: Vec<RawEvent> = Vec::new();
+    let mut declares_events = false;
     let mut templates: HashMap<String, Vec<TemplateItem>> = HashMap::new();
     // The template being collected: its tid, its items, and its depth in
     // `stack` (so only its direct children are fields, and only its own end
@@ -420,6 +426,7 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
                 && e.local_name().as_ref() == b"event"
                 && parent == Some(Elem::Events)
                 && grandparent == Some(Elem::Provider) => {
+                declares_events = true;
                 let attrs = read_attrs(e, &reader)?;
                 // An event without a parseable value cannot be keyed; skip it.
                 let Some(value) = attrs.value.as_deref().and_then(parse_number::<u16>) else {
@@ -519,6 +526,12 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
         };
 
         events.insert(key, EventDef { name: raw.name, template, fields });
+    }
+
+    // Otherwise it would replace a working manifest with one that decodes
+    // nothing.
+    if declares_events && events.is_empty() {
+        return Err(ManifestError::NoResolvableEvents);
     }
 
     Ok(ProviderManifest { name, events })
@@ -748,6 +761,32 @@ mod tests {
             parse(TEST_MANIFEST.as_bytes(), &other).err(),
             Some(ManifestError::NoMatchingProvider)
         );
+    }
+
+    #[test]
+    fn rejects_manifests_whose_declared_events_all_fail_to_resolve() {
+        let guid = Guid::from_u128(0x42);
+        let manifest = |events: &str| format!(
+            r#"<events><provider name="P" guid="{{00000000-0000-0000-0000-000000000042}}">
+<events>{events}</events><templates><template tid="T"/></templates>
+</provider></events>"#);
+
+        for events in [
+            r#"<event value="1" template="Missing"/>"#,
+            r#"<event value="bogus"/>"#,
+            r#"<event value="1" version="x"/><event value="2" template="Missing"/>"#,
+        ] {
+            assert_eq!(
+                parse(manifest(events).as_bytes(), &guid).err(),
+                Some(ManifestError::NoResolvableEvents),
+                "{events}"
+            );
+        }
+
+        // One resolvable event is enough, and declaring none is fine.
+        let some = manifest(r#"<event value="1" template="Missing"/><event value="2" template="T"/>"#);
+        assert_eq!(parse(some.as_bytes(), &guid).unwrap().events.len(), 1);
+        assert!(parse(manifest("").as_bytes(), &guid).unwrap().events.is_empty());
     }
 
     #[test]

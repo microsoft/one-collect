@@ -13,12 +13,14 @@
 //! seen:
 //!
 //! - A chunk written before the partial manifest's emission (before its
-//!   chunk 0, or before its chunks when the header differs) is stale and
-//!   discarded; it never disturbs the partial.
+//!   chunk 0 or a lower-numbered chunk it holds, or before its chunks when
+//!   the header differs) is stale and discarded; it never disturbs the
+//!   partial.
 //! - A chunk from a newer emission (a later chunk 0, a later chunk with a
-//!   different header, or a later copy of a chunk already held) replaces the
-//!   partial.  Chunks the partial holds that were written after the newer
-//!   emission's chunk 0 carry over.
+//!   different header, a later copy of a chunk already held, or a chunk
+//!   written after a higher-numbered chunk held) replaces the partial.
+//!   Chunks the partial holds that were written after the newer emission's
+//!   chunk 0 carry over.
 //! - Chunks that arrive before chunk 0 are buffered; when chunk 0 arrives,
 //!   buffered chunks written before it are discarded.
 //!
@@ -159,11 +161,18 @@ impl Partial {
             };
         }
 
-        if self.anchor().is_some_and(|anchor| timestamp < anchor) {
+        let slot = usize::from(env.chunk_number);
+        // One thread writes an emission's chunks in order, so a chunk written
+        // before a lower-numbered chunk held is from an older emission, and
+        // one written after a higher-numbered chunk held is from a newer one.
+        if self.chunks[..slot].iter().flatten().any(|c| timestamp < c.timestamp) {
             return Placement::Stale;
         }
 
-        match &self.chunks[usize::from(env.chunk_number)] {
+        match &self.chunks[slot] {
+            None if self.chunks[slot + 1..].iter().flatten().any(|c| c.timestamp < timestamp) => {
+                Placement::Supersede { carry_from: Some(timestamp) }
+            }
             None => Placement::Insert,
             // A later copy of a chunk already held comes from a newer
             // emission; every chunk of the partial's emission predates it.
@@ -522,6 +531,35 @@ mod tests {
         let r = a.add_chunk(key(1, 1), &build_chunk(3, 0, b"B0"), 20, now);
         assert_eq!((r.dropped, r.stale), (1, 1), "A is abandoned, B1 carries over");
         pending(r);
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"B2"), 22, now)), b"B0B1B2");
+        assert_eq!(a.total_bytes(), 0);
+    }
+
+    #[test]
+    fn chunks_out_of_write_order_are_from_different_emissions() {
+        let now = Instant::now();
+
+        // Emission A's chunks 0 and 2 (written at 10 and 12), then chunk 1 of
+        // emission B (21).  Chunk 1 was written after chunk 2, so B is newer
+        // and replaces A instead of completing a mixed manifest.
+        let mut a = Assembler::default();
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"A0"), 10, now));
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"A2"), 12, now));
+        let r = a.add_chunk(key(1, 1), &build_chunk(3, 1, b"B1"), 21, now);
+        assert_eq!((r.dropped, r.stale), (1, 2));
+        pending(r);
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"B0"), 20, now));
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"B2"), 22, now)), b"B0B1B2");
+
+        // In the other arrival order, A's chunk 2 was written before the
+        // chunk 1 held, so it's stale.
+        let mut a = Assembler::default();
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"A0"), 10, now));
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 1, b"B1"), 21, now));
+        let r = a.add_chunk(key(1, 1), &build_chunk(3, 2, b"A2"), 12, now);
+        assert_eq!((r.dropped, r.stale), (0, 1));
+        assert_eq!(rejected(r), Reject::Stale);
+        pending(a.add_chunk(key(1, 1), &build_chunk(3, 0, b"B0"), 20, now));
         assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(3, 2, b"B2"), 22, now)), b"B0B1B2");
         assert_eq!(a.total_bytes(), 0);
     }
