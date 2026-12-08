@@ -626,6 +626,13 @@ pub struct TdhDecodedEvent<'a> {
     /// let id = *my_map.entry(event.schema_id)
     ///     .or_insert_with(|| exporter.register(event.event_data.format()));
     /// ```
+    ///
+    /// Registering must copy the format (as `ExportRecordType::from_event`
+    /// does): the decoder frees an in-band manifest's schemas once no process
+    /// uses it or its caps evict it, so an exporter that writes metadata
+    /// later, such as when serializing a file, can't rely on the decoder
+    /// still holding it.  A `SchemaId` is never reused, so a registered ID
+    /// keeps describing the same layout.
     pub schema_id: SchemaId,
     /// Which schema source decoded this event.
     pub source: SchemaSourceKind,

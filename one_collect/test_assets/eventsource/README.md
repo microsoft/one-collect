@@ -7,7 +7,7 @@ as chunked ETW events and doesn't register it with the OS.
 | File | Purpose |
 |---|---|
 | `one_collect_test_eventsource.xml` | Real `EventSource.GenerateManifest` output for the fixture `TestSource` (provider `OneCollect-Test-InbandManifest`, GUID `{369e340b-d54c-5d95-1211-b7a318f16882}`). Unit tests and the emulated integration test use it. |
-| `EsFixture/` | Small .NET console app that defines `TestSource`. It can regenerate the manifest or emit live events. CI builds it for the live .NET test; you don't need it to build the crate or run the other tests. |
+| `EsFixture/` | Small .NET 11 console app that defines `TestSource`. It can regenerate the manifest or emit live events. Building it needs the .NET 11 SDK. CI builds it for the live .NET test; you don't need it to build the crate or run the other tests. |
 
 ## Fixture events
 

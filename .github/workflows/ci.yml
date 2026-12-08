@@ -128,10 +128,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The EventSource fixture targets .NET 11.  Install its SDK rather than
+      # relying on the SDKs that ship with the runner image.
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '11.0.x'
       - name: Build EventSource fixture
         # `tdh_decodes_live_dotnet_eventsource` drives this real .NET
-        # EventSource process.  The runner image ships the .NET 8 SDK that
-        # the fixture targets.
+        # EventSource process.
         run: dotnet build one_collect/test_assets/eventsource/EsFixture -c Release -o "${{ runner.temp }}/EsFixture"
       - name: Run etw_tdh_integration
         # The manifest-decode test (`tdh_decodes_compiled_manifest_all_types`)
