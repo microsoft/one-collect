@@ -380,9 +380,8 @@ fn len_prefix32_extent(slice: &[u8]) -> Option<usize> {
 /// to the end of `slice`, so an odd trailing byte isn't left for the next
 /// field.
 fn utf16_string_extent(slice: &[u8]) -> usize {
-    let (units, _) = slice.as_chunks::<2>();
-    units.iter()
-        .position(|unit| *unit == [0, 0])
+    slice.chunks_exact(2)
+        .position(|unit| unit[0] == 0 && unit[1] == 0)
         .map_or(slice.len(), |i| (i + 1) * 2)
 }
 
