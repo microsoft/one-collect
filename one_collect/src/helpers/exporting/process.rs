@@ -1148,6 +1148,44 @@ impl ExportProcess {
                 earlier_mappings = completed;
                 first = end;
             }
+
+            // A symbol registered after an overlay that omits it becomes
+            // visible over its own extent from its registration time.
+            let mut successors: Vec<ExportMapping> = Vec::new();
+            let mut by_time: Vec<_> = fallback_symbols.iter().collect();
+            by_time.sort_by_key(|(time, _)| *time);
+            for (time, symbol) in by_time {
+                let mut pieces = Vec::new();
+                for mapping in dyn_mappings.iter().chain(successors.iter()) {
+                    if mapping.time() >= *time {
+                        continue;
+                    }
+                    let Some(clipped) = Self::clip_symbol_to_mapping(symbol, mapping) else { continue };
+                    // Earlier visible symbols keep precedence over overlapping later ones.
+                    if !mapping.symbols().iter().any(|existing| {
+                        existing.start() <= clipped.end() && clipped.start() <= existing.end()
+                    }) {
+                        pieces.push(clipped);
+                    }
+                }
+                for clipped in pieces {
+                    let Some((start, end)) = self.dynamic_mapping_bounds(
+                        clipped.start(), *time, clipped.start(), clipped.end()) else { continue };
+                    if successors.iter().any(|mapping| mapping.time() == *time &&
+                        mapping.start() == start && mapping.end() == end &&
+                        mapping.symbols()[0].name_id() == clipped.name_id()) {
+                        continue;
+                    }
+                    let mapping_id = self.allocate_dynamic_mapping_id(map_index, used_mapping_ids);
+                    let mut mapping = ExportMapping::new(
+                        *time, 0, start, end, 0, true, mapping_id, UnwindType::Prolog);
+                    if let Some(clipped) = Self::clip_symbol_to_mapping(&clipped, &mapping) {
+                        mapping.add_symbol(clipped);
+                        successors.push(mapping);
+                    }
+                }
+            }
+            dyn_mappings.append(&mut successors);
         }
 
         /* Add any dynamic mappings */
@@ -1647,6 +1685,13 @@ mod tests {
         let mapping = process.find_mapping(ip, Some(10)).unwrap();
         assert_eq!(10, mapping.time());
         assert!(!mapping.symbols().iter().any(|symbol| symbol.start() <= ip && ip <= symbol.end()));
+
+        let mapping = process.find_mapping(ip, Some(15)).unwrap();
+        assert!(mapping.symbols().iter().any(|symbol| {
+            symbol.name_id() == 2 && symbol.start() <= ip && ip <= symbol.end()
+        }));
+        let mapping = process.find_mapping(page + 100, Some(15)).unwrap();
+        assert!(mapping.symbols().iter().any(|symbol| symbol.name_id() == 3));
     }
 
     #[cfg(target_os = "linux")]

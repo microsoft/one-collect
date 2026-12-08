@@ -1968,15 +1968,39 @@ impl ExportMachine {
         // registration, but not across another overlapping observation.
         if pending.iter().any(|event| !event.is_perf && event.unregister && valid(event)) {
             let mut last_at_address = HashMap::<u64, Vec<usize>>::new();
+            // Generations open before each tick, and for each perf-only
+            // registration the largest extent that would not overlap them.
+            let mut open = std::collections::BTreeMap::<u64, Vec<(u64, KernelDynamicSymbolKind, usize)>>::new();
+            let mut open_max_len = 0u64;
+            let mut free_extent = HashMap::<usize, u64>::new();
             let mut first = 0;
             while first < pending.len() {
                 let end = first + pending[first..].partition_point(|event| event.time == pending[first].time);
                 for index in first..end {
                     let event = pending[index];
+                    if !event.perf_extent_normalized || event.unregister {
+                        continue;
+                    }
+                    let at = open.get(&event.address).map_or(false, |entries| entries.iter()
+                        .any(|&(_, kind, name_id)| kind != event.kind || name_id != event.name_id));
+                    let below = open.range(event.address.saturating_sub(open_max_len)..event.address)
+                        .any(|(&address, entries)| entries.iter().any(|&(len, _, _)| address + len > event.address));
+                    let free = if at || below {
+                        0
+                    } else {
+                        open.range(event.address + 1..).next()
+                            .map_or(u64::MAX, |(&address, _)| address - event.address)
+                    };
+                    free_extent.insert(index, free);
+                }
+                for index in first..end {
+                    let event = pending[index];
                     if !event.is_perf && event.unregister && valid(&event) {
                         if let Some(previous) = last_at_address.get(&event.address) {
                             let load = pending[previous[0]];
-                            if previous.iter().all(|&i| pending[i].perf_extent_normalized &&
+                            let fits = free_extent.get(&previous[0])
+                                .map_or(false, |&free| event.len <= free);
+                            if fits && previous.iter().all(|&i| pending[i].perf_extent_normalized &&
                                 !pending[i].unregister && pending[i].kind == event.kind &&
                                 pending[i].name_id == event.name_id) {
                                 let overlaps = |other: &PendingKernelDynamicSymbol| {
@@ -2008,6 +2032,30 @@ impl ExportMachine {
                     at_address.entry(pending[index].address).or_default().push(index);
                 }
                 last_at_address.extend(at_address);
+                for event in &pending[first..end] {
+                    if !valid(event) {
+                        continue;
+                    }
+                    if event.unregister {
+                        if let Some(entries) = open.get_mut(&event.address) {
+                            let same = |entry: &(u64, KernelDynamicSymbolKind, usize)| {
+                                entry.1 == event.kind && entry.2 == event.name_id
+                            };
+                            let position = entries.iter().position(|entry| same(entry) && entry.0 == event.len)
+                                .or_else(|| entries.iter().position(same));
+                            if let Some(position) = position {
+                                entries.swap_remove(position);
+                                if entries.is_empty() {
+                                    open.remove(&event.address);
+                                }
+                            }
+                        }
+                    } else {
+                        open_max_len = open_max_len.max(event.len);
+                        open.entry(event.address).or_default()
+                            .push((event.len, event.kind, event.name_id));
+                    }
+                }
                 first = end;
             }
         }
@@ -2773,7 +2821,7 @@ mod tests {
     fn exact_trampoline_unload_does_not_refine_ambiguous_registration() {
         const X: u64 = 0x10000;
         const NAME: &str = "[bpf] bpf_trampoline_unload";
-        for overlap_time in [10, 15, 20] {
+        for overlap_time in [5, 10, 15, 20] {
             let mut machine = dynamic_test_machine();
             machine.queue_perf_kernel_dynamic_symbol(10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
             machine.add_kernel_dynamic_symbol(overlap_time, X + 64, 16, KernelDynamicSymbolKind::Bpf, false, "other");
@@ -2781,6 +2829,9 @@ mod tests {
             machine.apply_pending_kernel_dynamic_symbols();
 
             assert_eq!(None, dynamic_name(&machine, X + 32, 12));
+            if overlap_time < 10 {
+                assert_eq!(Some("other"), dynamic_name(&machine, X + 68, 12));
+            }
         }
     }
 

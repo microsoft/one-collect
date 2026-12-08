@@ -845,7 +845,6 @@ pub(crate) struct OSExportMachine {
     va_offsets: HashMap<ExportDevNode, u64>,
     path_buf: Writable<PathBuf>,
     bpf_lifecycle_unavailable: bool,
-    bpf_lifecycle_tracking: bool,
     bpf_lifecycle_start: u64,
 }
 
@@ -857,7 +856,6 @@ impl OSExportMachine {
             va_offsets: HashMap::new(),
             path_buf: Writable::new(PathBuf::new()),
             bpf_lifecycle_unavailable: false,
-            bpf_lifecycle_tracking: true,
             bpf_lifecycle_start: 0,
         }
     }
@@ -925,6 +923,7 @@ impl OSExportMachine {
         let soft_page_faults = machine.settings.soft_page_faults;
         let hard_page_faults = machine.settings.hard_page_faults;
         let events = machine.settings.events.take();
+        machine.os.bpf_lifecycle_unavailable = !machine.settings.os.bpf_symbols;
 
         let callstack_reader = match machine.settings.callstack_helper.take() {
             Some(callstack_helper) => { callstack_helper.to_reader() },
@@ -1612,10 +1611,12 @@ fn resolve_live_kernel_samples(
     ip_times: &[(u64, u64)],
     states: &mut [Option<usize>],
     live: &mut Vec<usize>,
+    marks: &mut Vec<bool>,
     index: &HashMap<u64, AddressGenerations>,
     generations: &[&KernelDynamicSymbol],
     coverage_start: u64) {
     live.clear();
+    marks.resize(generations.len(), false);
     for (state, (address, time)) in states.iter_mut().zip(ip_times) {
         let Some(candidates) = index.get(address) else {
             continue;
@@ -1628,12 +1629,17 @@ fn resolve_live_kernel_samples(
         for gen_index in &candidates.generations[lo..hi] {
             if generations[*gen_index].unload_time().map_or(true, |unload| unload > *time) {
                 *state = Some(*gen_index);
-                live.push(*gen_index);
+                if !marks[*gen_index] {
+                    marks[*gen_index] = true;
+                    live.push(*gen_index);
+                }
             }
         }
     }
+    for gen_index in live.iter() {
+        marks[*gen_index] = false;
+    }
     live.sort_unstable();
-    live.dedup();
 }
 
 #[cfg(target_os = "linux")]
@@ -1855,6 +1861,7 @@ impl ExportMachineOSHooks for ExportMachine {
         let mut ip_times: Vec<(u64, u64)> = Vec::new();
         let mut states: Vec<Option<usize>> = Vec::new();
         let mut emitted: Vec<usize> = Vec::new();
+        let mut emitted_marks: Vec<bool> = Vec::new();
         let mut time_ambiguous = 0u64;
 
         // Phase 3: For each process, assign symbols from the matched set.
@@ -1935,7 +1942,7 @@ impl ExportMachineOSHooks for ExportMachine {
 
             states.clear();
             states.resize(ip_times.len(), None);
-            resolve_live_kernel_samples(&ip_times, &mut states, &mut emitted,
+            resolve_live_kernel_samples(&ip_times, &mut states, &mut emitted, &mut emitted_marks,
                 &address_generations, &generations, self.os.bpf_lifecycle_start);
 
             /*
@@ -2714,7 +2721,6 @@ impl UniversalExporterOSHooks for UniversalExporter {
                     let mut machine = exporter.borrow_mut();
                     machine.os.bpf_lifecycle_unavailable = !bpf_symbols ||
                         (ksymbol_records_supported() && !system_wide_ksymbols);
-                    machine.os.bpf_lifecycle_tracking = system_wide_ksymbols;
                     machine.os.bpf_lifecycle_start = coverage_start.unwrap_or(0);
                 }
                 /* Capture environment while perf rings are being consumed. */
@@ -3025,7 +3031,6 @@ mod tests {
         let mut session = PerfSession::new(Box::new(source));
         let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
         let exporter = session.build_exporter(settings).unwrap();
-        exporter.borrow_mut().os.bpf_lifecycle_tracking = false;
         session.parse_all().unwrap();
         assert_eq!(3, exporter.borrow().lost_events());
 
@@ -3033,6 +3038,24 @@ mod tests {
         add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
         machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "native")]));
         assert_eq!(Some("native".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+    }
+
+    #[test]
+    fn direct_exporter_withholds_final_bpf_names_unless_opted_in() {
+        for (settings, expected) in [
+            (ExportSettings::new(CallstackHelper::new()), None),
+            (ExportSettings::new(CallstackHelper::new()).with_bpf_symbols(),
+                Some("[bpf] final".to_string())),
+        ] {
+            let mut session = PerfSession::new(Box::new(LostDataSource::new(Vec::new())));
+            let exporter = session.build_exporter(settings.without_process_fs()).unwrap();
+            let mut machine = exporter.borrow_mut();
+            add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+            machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![
+                (BPF_X, BPF_X + 63, "[bpf] final"),
+            ]));
+            assert_eq!(expected, resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        }
     }
 
     #[test]
@@ -3704,7 +3727,7 @@ mod tests {
         let generations: Vec<_> = symbols.symbols().iter().collect();
         let index = index_address_generations(&[BPF_X], &generations);
         let mut live = Vec::new();
-        resolve_live_kernel_samples(&ip_times, &mut states, &mut live, &index, &generations, 0);
+        resolve_live_kernel_samples(&ip_times, &mut states, &mut live, &mut Vec::new(), &index, &generations, 0);
         assert_eq!((0..1000).collect::<Vec<_>>(), live);
         for (time, state) in states.iter().enumerate() {
             let expected = if time % 100 < 50 { Some(time / 100) } else { None };

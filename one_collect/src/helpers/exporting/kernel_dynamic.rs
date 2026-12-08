@@ -575,23 +575,22 @@ impl KernelDynamicSymbols {
             self.stats = baseline.stats.clone();
             self.stats.invalid += self.invalid_snapshot_count - baseline.invalid_snapshot_count;
             self.snapshot_observations.clear();
-            for record in self.records_since_snapshot.clone() {
+            for record in std::mem::take(&mut self.records_since_snapshot) {
                 if record.unregister {
                     self.unregister(record.time, record.address, record.len, record.kind, record.name_id);
                 } else {
                     self.register(record.time, record.address, record.len, record.kind, record.name_id);
                 }
             }
-            self.snapshot_baseline = Some(baseline);
             self.snapshots.clone_from(&self.snapshot_history);
-        } else {
-            self.snapshot_baseline = Some(SnapshotBaseline {
-                symbols: self.symbols.clone(),
-                open: self.open.clone(),
-                stats: self.stats.clone(),
-                invalid_snapshot_count: self.invalid_snapshot_count,
-            });
         }
+        /* Save lifecycle-only state so later passes replay only new records. */
+        self.snapshot_baseline = Some(SnapshotBaseline {
+            symbols: self.symbols.clone(),
+            open: self.open.clone(),
+            stats: self.stats.clone(),
+            invalid_snapshot_count: self.invalid_snapshot_count,
+        });
         self.snapshot_records_pending = false;
         let mut snapshots = std::mem::take(&mut self.snapshots);
         self.range_index.take();
@@ -771,7 +770,7 @@ impl KernelDynamicSymbols {
                         unload_time.map_or(
                             symbol.load_time,
                             |unload| unload.min(symbol.load_time)));
-                } else if let Some(unload) = symbol.unload_time {
+                } else if let Some(unload) = symbol.unload_time.filter(|unload| *unload <= snapshot.time) {
                     load_time = load_time.max(unload);
                 }
             }
@@ -1259,6 +1258,22 @@ mod tests {
         assert_eq!(Some(2), names(&symbols, X, 21));
         assert_eq!(None, symbols.symbols().iter()
             .find(|symbol| symbol.name_id() == 2).unwrap().unload_time());
+    }
+
+    #[test]
+    fn tied_snapshot_outside_later_unloaded_replacement_keeps_lifetime() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.register(20, X, 32, bpf, 2);
+        symbols.unregister(40, X, 32, bpf, 2);
+        symbols.add_snapshot(20, X, 64, bpf, 1);
+        symbols.apply_snapshots();
+
+        assert_eq!(Some(1), names(&symbols, X + 48, 20));
+        assert_eq!(Some(2), names(&symbols, X, 30));
+        assert_eq!(None, names(&symbols, X + 48, 21));
     }
 
     #[test]
