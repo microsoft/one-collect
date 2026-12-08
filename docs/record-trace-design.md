@@ -134,7 +134,7 @@ record-trace --on-cpu --pid 42
 ```bash
 record-trace --on-cpu --bpf-symbols
 ```
-By default, BPF frames are left unresolved. `--bpf-symbols` tracks BPF program load/unload so samples resolve, best effort, to the program loaded at sample time. Programs that were never observed during recording (for example, a program loaded before startup whose snapshot did not complete before the trace stopped) fall back to the final `/proc/kallsyms` name, which can belong to a later program that reused the address.
+By default, BPF frames are left unresolved. `--bpf-symbols` tracks BPF program load/unload so samples resolve, best effort, to the program loaded at sample time. Programs that were never observed during recording (for example, a program loaded before startup whose snapshot did not complete before the trace stopped) fall back to a matching final `/proc/kallsyms` name, which can belong to a later program that reused the address. On kernels that report BPF load/unload events, this fallback is skipped when lifecycle coverage is incomplete (for example, when a PID-filtered recording cannot open the system-wide descriptors), and those frames stay unresolved.
 
 ### Capture Script File
 ```bash

@@ -1576,8 +1576,8 @@ fn kernel_dynamic_module(kind: KernelDynamicSymbolKind, name: &str) -> &'static 
 #[cfg(target_os = "linux")]
 struct AddressGenerations {
     generations: Vec<usize>,
-    /* Running max of unload times (u64::MAX while loaded). */
-    max_unload: Vec<u64>,
+    /* Latest unload among each prefix; None once any is still open. */
+    max_unload: Vec<Option<u64>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1588,13 +1588,13 @@ fn index_address_generations(
     for (gen_index, generation) in generations.iter().enumerate() {
         let first = addrs.partition_point(|addr| *addr < generation.start());
         let last = addrs.partition_point(|addr| *addr <= generation.end());
-        let unload = generation.unload_time().unwrap_or(u64::MAX);
+        let unload = generation.unload_time();
         for addr in &addrs[first..last] {
             let entry = index.entry(*addr).or_insert_with(|| AddressGenerations {
                 generations: Vec::new(),
                 max_unload: Vec::new(),
             });
-            let max = entry.max_unload.last().map_or(unload, |max| unload.max(*max));
+            let max = entry.max_unload.last().map_or(unload, |max| unload.zip(*max).map(|(a, b)| a.max(b)));
             entry.generations.push(gen_index);
             entry.max_unload.push(max);
         }
@@ -1625,7 +1625,7 @@ fn resolve_live_kernel_samples(
         let hi = candidates.generations.partition_point(|gen_index| {
             generations[*gen_index].load_time().max(coverage_start) <= *time
         });
-        let lo = candidates.max_unload[..hi].partition_point(|unload| *unload <= *time);
+        let lo = candidates.max_unload[..hi].partition_point(|unload| unload.is_some_and(|unload| unload <= *time));
         for gen_index in &candidates.generations[lo..hi] {
             if generations[*gen_index].unload_time().map_or(true, |unload| unload > *time) {
                 *state = Some(*gen_index);
@@ -3597,10 +3597,10 @@ mod tests {
     #[test]
     fn kernel_mappings_order_records_from_independently_drained_cpus() {
         let mut machine = kernel_test_machine();
-        machine.queue_kernel_dynamic_symbol(2 * SEC, BPF_X, 64,
-            KernelDynamicSymbolKind::Bpf, true, "[bpf] a", false);
-        machine.queue_kernel_dynamic_symbol(SEC, BPF_X, 64,
-            KernelDynamicSymbolKind::Bpf, false, "[bpf] a", false);
+        machine.add_kernel_dynamic_symbol(2 * SEC, BPF_X, 64,
+            KernelDynamicSymbolKind::Bpf, true, "[bpf] a");
+        machine.add_kernel_dynamic_symbol(SEC, BPF_X, 64,
+            KernelDynamicSymbolKind::Bpf, false, "[bpf] a");
         add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
         add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
         let mut kallsyms = KallsymsMock::new(vec![]);
@@ -3612,8 +3612,8 @@ mod tests {
     #[test]
     fn manual_and_perf_lifecycle_records_are_reconciled_together() {
         let mut machine = kernel_test_machine();
-        machine.queue_kernel_dynamic_symbol(SEC, BPF_X, 64,
-            KernelDynamicSymbolKind::Bpf, false, "[bpf] a", false);
+        machine.add_kernel_dynamic_symbol(SEC, BPF_X, 64,
+            KernelDynamicSymbolKind::Bpf, false, "[bpf] a");
         machine.add_kernel_dynamic_symbol(2 * SEC, BPF_X, 64,
             KernelDynamicSymbolKind::Bpf, true, "[bpf] a");
         add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
@@ -3733,6 +3733,23 @@ mod tests {
             let expected = if time % 100 < 50 { Some(time / 100) } else { None };
             assert_eq!(expected, *state, "time {time}");
         }
+    }
+
+    #[test]
+    fn max_time_sample_selects_open_generation() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, BPF_X, 64, bpf, 0);
+        symbols.unregister(20, BPF_X, 64, bpf, 0);
+        symbols.register(30, BPF_X, 64, bpf, 1);
+        let ip_times = vec![(BPF_X, u64::MAX)];
+        let mut states = vec![None; ip_times.len()];
+        let generations: Vec<_> = symbols.symbols().iter().collect();
+        let index = index_address_generations(&[BPF_X], &generations);
+        let mut live = Vec::new();
+        resolve_live_kernel_samples(&ip_times, &mut states, &mut live, &mut Vec::new(), &index, &generations, 0);
+        assert_eq!(vec![1], live);
+        assert_eq!(Some(1), states[0]);
     }
 
     #[test]

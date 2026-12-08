@@ -1885,7 +1885,8 @@ impl ExportMachine {
         kind: KernelDynamicSymbolKind,
         unregister: bool,
         name: &str) {
-        self.queue_kernel_dynamic_symbol(time, address, len, kind, unregister, name, false);
+        self.queue_kernel_dynamic_symbol_with_source(
+            time, address, len, kind, unregister, name, false, false);
     }
 
     /// Returns the reconciled symbols. On Linux, new records and snapshots
@@ -1893,20 +1894,6 @@ impl ExportMachine {
     /// collection remains empty.
     pub fn kernel_dynamic_symbols(&self) -> &KernelDynamicSymbols {
         &self.kernel_dynamic_symbols
-    }
-
-    #[cfg(target_os = "linux")]
-    fn queue_kernel_dynamic_symbol(
-        &mut self,
-        time: u64,
-        address: u64,
-        len: u64,
-        kind: KernelDynamicSymbolKind,
-        unregister: bool,
-        name: &str,
-        perf_extent_normalized: bool) {
-        self.queue_kernel_dynamic_symbol_with_source(
-            time, address, len, kind, unregister, name, false, perf_extent_normalized);
     }
 
     #[cfg(target_os = "linux")]
@@ -2051,9 +2038,28 @@ impl ExportMachine {
                             }
                         }
                     } else {
-                        open_max_len = open_max_len.max(event.len);
+                        // Mirror replay: manual and perf copies of one
+                        // identity coalesce, and a registration retires
+                        // the open generations it overlaps.
+                        let len = open.get(&event.address)
+                            .and_then(|entries| entries.iter()
+                                .find(|entry| entry.1 == event.kind && entry.2 == event.name_id))
+                            .map_or(event.len, |entry| entry.0.max(event.len));
+                        let end = event.address + len;
+                        let retired: Vec<u64> = open.range(event.address.saturating_sub(open_max_len)..end)
+                            .map(|(&address, _)| address)
+                            .collect();
+                        for address in retired {
+                            if let Some(entries) = open.get_mut(&address) {
+                                entries.retain(|entry| address + entry.0 <= event.address);
+                                if entries.is_empty() {
+                                    open.remove(&address);
+                                }
+                            }
+                        }
+                        open_max_len = open_max_len.max(len);
                         open.entry(event.address).or_default()
-                            .push((event.len, event.kind, event.name_id));
+                            .push((len, event.kind, event.name_id));
                     }
                 }
                 first = end;
@@ -2139,15 +2145,33 @@ impl ExportMachine {
             });
             let registrations: HashSet<_> = group.iter()
                 .filter(|event| !event.unregister && !ordered.contains(&key(event))).map(key).collect();
-            let mut closed_prior = HashSet::new();
+            let mut closed_prior = HashMap::new();
             let mut early = Vec::new();
             let mut late = HashMap::<_, Vec<PendingKernelDynamicSymbol>>::new();
-            for event in group.iter().filter(|event| event.unregister && !ordered.contains(&key(event))) {
+            for (position, event) in group.iter().enumerate() {
+                if !event.unregister || ordered.contains(&key(event)) {
+                    continue;
+                }
                 let identity = key(event);
-                let closes_prior = self.kernel_dynamic_symbols.has_open_identity(
-                    event.address, event.len, event.kind, event.name_id) &&
-                    closed_prior.insert(identity);
-                if !closes_prior && registrations.contains(&identity) {
+                if !closed_prior.contains_key(&identity) && self.kernel_dynamic_symbols.has_open_identity(
+                    event.address, event.len, event.kind, event.name_id) {
+                    closed_prior.insert(identity, (event.is_perf, false));
+                    early.push(*event);
+                    continue;
+                }
+                // The other source's copy of the same retirement is a
+                // duplicate unless that source registered a replacement first.
+                if let Some((source, paired)) = closed_prior.get_mut(&identity) {
+                    let replaced_first = group[..position].iter().any(|other| {
+                        !other.unregister && other.is_perf == event.is_perf && key(other) == identity
+                    });
+                    if !*paired && *source != event.is_perf && !replaced_first {
+                        *paired = true;
+                        self.kernel_dynamic_symbols.stats_mut().duplicates += 1;
+                        continue;
+                    }
+                }
+                if registrations.contains(&identity) {
                     late.entry(identity).or_default().push(*event);
                 } else {
                     early.push(*event);
@@ -2833,6 +2857,37 @@ mod tests {
                 assert_eq!(Some("other"), dynamic_name(&machine, X + 68, 12));
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn coalesced_trampoline_copies_are_retired_by_overlapping_registration() {
+        const X: u64 = 0x10000;
+        const NAME: &str = "[bpf] bpf_trampoline_unload";
+        let mut machine = dynamic_test_machine();
+        machine.add_kernel_dynamic_symbol(2, X + 64, 128, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.queue_perf_kernel_dynamic_symbol(2, X + 64, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.queue_perf_kernel_dynamic_symbol(5, X + 64, 4096, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+        machine.queue_perf_kernel_dynamic_symbol(10, X, 4096, KernelDynamicSymbolKind::OutOfLine, false, NAME);
+        machine.add_kernel_dynamic_symbol(20, X, 128, KernelDynamicSymbolKind::OutOfLine, true, NAME);
+        machine.apply_pending_kernel_dynamic_symbols();
+
+        assert_eq!(Some(NAME), dynamic_name(&machine, X + 32, 15));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cross_source_unload_does_not_retire_same_tick_replacement() {
+        const X: u64 = 0x10000;
+        let mut machine = dynamic_test_machine();
+        machine.add_kernel_dynamic_symbol(1, X, 64, KernelDynamicSymbolKind::Bpf, false, "A");
+        machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, true, "A");
+        machine.queue_perf_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, true, "A");
+        machine.add_kernel_dynamic_symbol(10, X, 64, KernelDynamicSymbolKind::Bpf, false, "A");
+        machine.apply_pending_kernel_dynamic_symbols();
+
+        assert_eq!(Some("A"), dynamic_name(&machine, X, 5));
+        assert_eq!(Some("A"), dynamic_name(&machine, X, 15));
     }
 
     #[cfg(target_os = "linux")]

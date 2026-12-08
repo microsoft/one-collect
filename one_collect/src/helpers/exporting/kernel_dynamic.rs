@@ -458,7 +458,14 @@ impl KernelDynamicSymbols {
                symbol.len == len &&
                symbol.kind == kind &&
                symbol.name_id == name_id {
-                self.stats.duplicates += 1;
+                // The first unregister of a generation implicitly retired at
+                // this time is its observed unload, not a duplicate.
+                if symbol.observed_unload_time.is_none() {
+                    self.symbols[index].observed_unload_time = Some(time);
+                    self.stats.unregisters += 1;
+                } else {
+                    self.stats.duplicates += 1;
+                }
                 return;
             }
 
@@ -776,7 +783,11 @@ impl KernelDynamicSymbols {
             }
 
             if let Some(index) = described {
-                if unnamed_observed_generation(&self.symbols[index]) {
+                // A snapshot tied to a matching unregister describes the
+                // retiring program, not a replacement registered at the tie.
+                let tied_replacement = tied_unload && self.symbols[index].load_observed &&
+                    self.symbols[index].load_time == snapshot.time;
+                if unnamed_observed_generation(&self.symbols[index]) && !tied_replacement {
                     self.symbols[index].name_id = snapshot.name_id;
                 }
                 if uncertain {
@@ -1274,6 +1285,36 @@ mod tests {
         assert_eq!(Some(1), names(&symbols, X + 48, 20));
         assert_eq!(Some(2), names(&symbols, X, 30));
         assert_eq!(None, names(&symbols, X + 48, 21));
+    }
+
+    #[test]
+    fn unregister_after_tied_implicit_retire_is_observed() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.register(40, X + 32, 64, bpf, 2);
+        symbols.unregister(40, X, 64, bpf, 1);
+
+        let a = symbols.symbols().iter().find(|symbol| symbol.name_id() == 1).unwrap();
+        assert_eq!(Some(40), a.observed_unload_time);
+        assert_eq!(1, symbols.stats().unregisters);
+        assert_eq!(0, symbols.stats().duplicates);
+        assert_eq!(Some(2), names(&symbols, X + 48, 50));
+    }
+
+    #[test]
+    fn tied_snapshot_does_not_name_nameless_replacement() {
+        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = KernelDynamicSymbols::new();
+        symbols.register(10, X, 64, bpf, 1);
+        symbols.unregister(20, X, 64, bpf, 1);
+        symbols.register(20, X, 64, bpf, 3);
+        symbols.unregister(40, X, 64, bpf, 3);
+        symbols.add_snapshot(20, X, 64, bpf, 1);
+        symbols.apply_snapshots_with(|_, _| false, |name| name == 3);
+
+        assert_eq!(Some(3), names(&symbols, X, 30));
+        assert_eq!(Some(1), names(&symbols, X, 15));
     }
 
     #[test]
