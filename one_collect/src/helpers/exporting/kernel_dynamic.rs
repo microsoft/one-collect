@@ -15,7 +15,7 @@
 //! resolved against the code that was actually present when they were taken.
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The kind of kernel dynamic code a symbol describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -151,7 +151,7 @@ struct SnapshotSymbol {
 #[derive(Clone)]
 struct SnapshotBaseline {
     symbols: Vec<KernelDynamicSymbol>,
-    open: HashMap<u64, usize>,
+    open: BTreeMap<u64, usize>,
     stats: KernelDynamicSymbolStats,
     invalid_snapshot_count: u64,
 }
@@ -170,7 +170,7 @@ struct LifecycleRecord {
 #[derive(Default)]
 pub struct KernelDynamicSymbols {
     symbols: Vec<KernelDynamicSymbol>,
-    open: HashMap<u64, usize>,
+    open: BTreeMap<u64, usize>,
     snapshots: Vec<SnapshotSymbol>,
     snapshot_history: Vec<SnapshotSymbol>,
     /* Preserve point observations if an inferred lifetime is later discarded. */
@@ -182,6 +182,10 @@ pub struct KernelDynamicSymbols {
     range_index: OnceCell<KernelDynamicRangeIndex>,
     stats: KernelDynamicSymbolStats,
     invalid_snapshot_count: u64,
+    /* (start, index) of every generation, for overlap queries. */
+    by_start: BTreeSet<(u64, usize)>,
+    /* Upper bound on any generation's length, bounding overlap queries. */
+    max_len: u64,
 }
 
 pub(crate) struct KernelDynamicRangeIndex {
@@ -268,6 +272,7 @@ impl KernelDynamicSymbols {
 
     pub(crate) fn reset_for_replay(&mut self) {
         self.symbols.clear();
+        self.by_start.clear();
         self.open.clear();
         self.snapshots.clone_from(&self.snapshot_history);
         self.snapshot_observations.clear();
@@ -285,6 +290,38 @@ impl KernelDynamicSymbols {
         address: u64,
         len: u64) -> bool {
         len != 0 && address.checked_add(len).is_some()
+    }
+
+    fn push_symbol(&mut self, symbol: KernelDynamicSymbol) {
+        self.max_len = self.max_len.max(symbol.len);
+        self.by_start.insert((symbol.start, self.symbols.len()));
+        self.symbols.push(symbol);
+    }
+
+    fn rebuild_by_start(&mut self) {
+        self.by_start = self.symbols.iter().enumerate()
+            .map(|(index, symbol)| (symbol.start, index))
+            .collect();
+    }
+
+    /// Indices of generations overlapping `[start, end_exclusive)`, ascending.
+    fn overlapping(&self, start: u64, end_exclusive: u64) -> Vec<usize> {
+        let low = start.saturating_sub(self.max_len);
+        let mut indices: Vec<usize> = self.by_start.range((low, 0)..(end_exclusive, 0))
+            .map(|(_, index)| *index)
+            .filter(|index| self.symbols[*index].overlaps(start, end_exclusive))
+            .collect();
+        indices.sort_unstable();
+        indices
+    }
+
+    /// Open generations overlapping `[start, end_exclusive)`.
+    fn open_overlapping(&self, start: u64, end_exclusive: u64) -> Vec<(u64, usize)> {
+        let low = start.saturating_sub(self.max_len);
+        self.open.range(low..end_exclusive)
+            .filter(|(_, index)| self.symbols[**index].overlaps(start, end_exclusive))
+            .map(|(start, index)| (*start, *index))
+            .collect()
     }
 
     pub(crate) fn has_open_identity(
@@ -344,13 +381,7 @@ impl KernelDynamicSymbols {
          * it cannot be attributed beyond this point.
          */
         let end_exclusive = address + len;
-        let mut stale = Vec::new();
-
-        for (start, index) in &self.open {
-            if self.symbols[*index].overlaps(address, end_exclusive) {
-                stale.push((*start, *index));
-            }
-        }
+        let stale = self.open_overlapping(address, end_exclusive);
 
         for (start, index) in stale {
             self.open.remove(&start);
@@ -360,7 +391,7 @@ impl KernelDynamicSymbols {
 
         self.open.insert(address, self.symbols.len());
 
-        self.symbols.push(
+        self.push_symbol(
             KernelDynamicSymbol {
                 start: address,
                 len,
@@ -419,10 +450,8 @@ impl KernelDynamicSymbols {
         let mut load_time = 0;
         let mut observed_load_bound: Option<u64> = None;
 
-        for symbol in &self.symbols {
-            if !symbol.overlaps(address, end_exclusive) {
-                continue;
-            }
+        for index in self.overlapping(address, end_exclusive) {
+            let symbol = &self.symbols[index];
 
             if symbol.start == address &&
                symbol.unload_time == Some(time) &&
@@ -447,10 +476,7 @@ impl KernelDynamicSymbols {
             }
         }
 
-        let stale: Vec<(u64, usize)> = self.open.iter()
-            .filter(|(_, index)| self.symbols[**index].overlaps(address, end_exclusive))
-            .map(|(start, index)| (*start, *index))
-            .collect();
+        let stale = self.open_overlapping(address, end_exclusive);
 
         for (start, index) in stale {
             self.open.remove(&start);
@@ -459,7 +485,7 @@ impl KernelDynamicSymbols {
             load_time = time;
         }
 
-        self.symbols.push(
+        self.push_symbol(
             KernelDynamicSymbol {
                 start: address,
                 len,
@@ -544,6 +570,7 @@ impl KernelDynamicSymbols {
          */
         if let Some(baseline) = self.snapshot_baseline.take() {
             self.symbols.clone_from(&baseline.symbols);
+            self.rebuild_by_start();
             self.open.clone_from(&baseline.open);
             self.stats = baseline.stats.clone();
             self.stats.invalid += self.invalid_snapshot_count - baseline.invalid_snapshot_count;
@@ -572,10 +599,12 @@ impl KernelDynamicSymbols {
 
         for snapshot in snapshots {
             let end_exclusive = snapshot.start + snapshot.len;
+            let overlap = self.overlapping(snapshot.start, end_exclusive);
             // An unmatched unregister can identify a preloaded program only
             // when no other lifecycle or snapshot evidence could describe a
             // different occupant during its inferred lifetime.
-            let unnamed_inferred_generations: Vec<_> = self.symbols.iter()
+            let unnamed_inferred_generations: Vec<_> = overlap.iter()
+                .map(|index| &self.symbols[*index])
                 .filter(|candidate| {
                     if candidate.load_observed || candidate.kind != KernelDynamicSymbolKind::Bpf ||
                         candidate.start != snapshot.start || candidate.len != snapshot.len ||
@@ -585,7 +614,7 @@ impl KernelDynamicSymbols {
                     let Some(end) = candidate.observed_unload_time.filter(|end| *end > snapshot.time) else {
                         return false;
                     };
-                    let lifecycle_conflict = self.symbols.iter().any(|other| {
+                    let lifecycle_conflict = overlap.iter().map(|index| &self.symbols[*index]).any(|other| {
                         !std::ptr::eq(*candidate, other) &&
                             other.overlaps(candidate.start, candidate.end_exclusive()) &&
                             ((other.load_time < end &&
@@ -629,7 +658,7 @@ impl KernelDynamicSymbols {
              * Otherwise keep only the snapshot timestamp rather than
              * inventing a transition.
              */
-            let uncertain = self.symbols.iter().any(|symbol| {
+            let uncertain = overlap.iter().map(|index| &self.symbols[*index]).any(|symbol| {
                 symbol.overlaps(snapshot.start, end_exclusive) &&
                     !matches_snapshot(symbol) &&
                     symbol.observed_unload_time.is_some_and(|unload| unload > snapshot.time) &&
@@ -639,21 +668,22 @@ impl KernelDynamicSymbols {
                         symbol.observed_load_bound.map_or(true, |bound| bound <= snapshot.time)
                     }
             });
-            let tied_unload = self.symbols.iter().any(|symbol| {
+            let tied_unload = overlap.iter().map(|index| &self.symbols[*index]).any(|symbol| {
                 matches_snapshot(symbol) &&
                     symbol.observed_unload_time == Some(snapshot.time)
             });
-            let conflicts: Vec<usize> = self.symbols.iter().enumerate()
-                .filter(|(_, symbol)| {
+            let conflicts: Vec<usize> = overlap.iter().copied()
+                .filter(|index| {
+                    let symbol = &self.symbols[*index];
                     symbol.overlaps(snapshot.start, end_exclusive) &&
                         symbol.is_live_at(snapshot.time) &&
                         !matches_snapshot(symbol) &&
                         !(tied_unload && symbol.load_observed &&
                           symbol.load_time == snapshot.time)
                 })
-                .map(|(index, _)| index)
                 .collect();
             let mut snapshot_conflict = false;
+            let mut observed_copies = Vec::new();
             for index in conflicts {
                 let start = self.symbols[index].start;
                 let inferred_later_unload = !self.symbols[index].load_observed &&
@@ -684,7 +714,10 @@ impl KernelDynamicSymbols {
                         observed.load_time = *time;
                         observed.unload_time = Some(*time + 1);
                         observed.observed_unload_time = None;
-                        self.symbols.push(observed);
+                        observed_copies.push(observed);
+                    }
+                    for observed in observed_copies.drain(..) {
+                        self.push_symbol(observed);
                     }
                     self.symbols[index].load_time = snapshot.time;
                 }
@@ -694,7 +727,8 @@ impl KernelDynamicSymbols {
             let mut unload_time = if uncertain { snapshot.time.checked_add(1) } else { None };
             let mut described = None;
 
-            for (index, symbol) in self.symbols.iter().enumerate() {
+            for index in self.overlapping(snapshot.start, end_exclusive) {
+                let symbol = &self.symbols[index];
                 if !symbol.overlaps(snapshot.start, end_exclusive) {
                     continue;
                 }
@@ -764,7 +798,8 @@ impl KernelDynamicSymbols {
             let snapshot_name_id = if !snapshot.name_is_exact &&
                 snapshot.kind == KernelDynamicSymbolKind::Bpf && snapshot.tag_is_known {
                 let mut names = HashSet::new();
-                for symbol in &self.symbols {
+                for index in self.overlapping(snapshot.start, end_exclusive) {
+                    let symbol = &self.symbols[index];
                     if symbol.start == snapshot.start &&
                         symbol.len == snapshot.len &&
                         symbol.kind == snapshot.kind &&
@@ -792,7 +827,7 @@ impl KernelDynamicSymbols {
             }
 
             self.snapshot_observations.push((self.symbols.len(), snapshot.time));
-            self.symbols.push(
+            self.push_symbol(
                 KernelDynamicSymbol {
                     start: snapshot.start,
                     len: snapshot.len,
@@ -869,6 +904,42 @@ mod tests {
 
     fn names(symbols: &KernelDynamicSymbols, address: u64, time: u64) -> Option<usize> {
         symbols.find(address, time).map(|symbol| symbol.name_id())
+    }
+
+    #[test]
+    fn overlap_index_matches_linear_scan() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut rand = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let kinds = [KernelDynamicSymbolKind::Bpf, KernelDynamicSymbolKind::OutOfLine];
+        for _ in 0..500 {
+            let mut symbols = KernelDynamicSymbols::new();
+            let mut time = 0;
+            for step in 0..rand(50) {
+                time += rand(3);
+                let address = X + rand(8) * 16;
+                let len = 1 + rand(64);
+                let kind = kinds[rand(2) as usize];
+                let name = rand(4) as usize;
+                match rand(3) {
+                    0 => symbols.register(time, address, len, kind, name),
+                    1 => symbols.unregister(time, address, len, kind, name),
+                    _ => symbols.add_snapshot(rand(time + 1), address, len, kind, name),
+                }
+                if step % 7 == 0 { symbols.apply_snapshots(); }
+                for _ in 0..4 {
+                    let start = X + rand(200);
+                    let end = start + 1 + rand(64);
+                    let linear: Vec<_> = (0..symbols.symbols.len())
+                        .filter(|index| symbols.symbols[*index].overlaps(start, end)).collect();
+                    assert_eq!(linear, symbols.overlapping(start, end));
+                    let mut open: Vec<_> = symbols.open.iter()
+                        .filter(|(_, index)| symbols.symbols[**index].overlaps(start, end))
+                        .map(|(start, index)| (*start, *index)).collect();
+                    open.sort_unstable();
+                    assert_eq!(open, symbols.open_overlapping(start, end));
+                }
+            }
+        }
     }
 
     #[test]

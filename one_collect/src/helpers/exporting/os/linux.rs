@@ -1573,34 +1573,67 @@ fn kernel_dynamic_module(kind: KernelDynamicSymbolKind, name: &str) -> &'static 
     }
 }
 
+/* Generations containing each sampled dynamic address, in generation order. */
 #[cfg(target_os = "linux")]
-fn mark_live_kernel_samples(
+struct AddressGenerations {
+    generations: Vec<usize>,
+    /* Running max of unload times (u64::MAX while loaded). */
+    max_unload: Vec<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn index_address_generations(
+    addrs: &[u64],
+    generations: &[&KernelDynamicSymbol]) -> HashMap<u64, AddressGenerations> {
+    let mut index: HashMap<u64, AddressGenerations> = HashMap::new();
+    for (gen_index, generation) in generations.iter().enumerate() {
+        let first = addrs.partition_point(|addr| *addr < generation.start());
+        let last = addrs.partition_point(|addr| *addr <= generation.end());
+        let unload = generation.unload_time().unwrap_or(u64::MAX);
+        for addr in &addrs[first..last] {
+            let entry = index.entry(*addr).or_insert_with(|| AddressGenerations {
+                generations: Vec::new(),
+                max_unload: Vec::new(),
+            });
+            let max = entry.max_unload.last().map_or(unload, |max| unload.max(*max));
+            entry.generations.push(gen_index);
+            entry.max_unload.push(max);
+        }
+    }
+    index
+}
+
+/*
+ * Sets each sample's state to the latest generation live at its time and
+ * collects, in generation order, every generation live for any sample.
+ */
+#[cfg(target_os = "linux")]
+fn resolve_live_kernel_samples(
     ip_times: &[(u64, u64)],
     states: &mut [Option<usize>],
-    generation: &KernelDynamicSymbol,
-    gen_index: usize,
-    coverage_start: u64) -> bool {
-    let mut first = ip_times.partition_point(|(addr, _)| *addr < generation.start());
-    let last = ip_times.partition_point(|(addr, _)| *addr <= generation.end());
-    let mut live = false;
-
-    while first < last {
-        let address = ip_times[first].0;
-        let end = first + ip_times[first..last].partition_point(|(addr, _)| *addr == address);
-        let times = &ip_times[first..end];
-        let from = times.partition_point(|(_, time)| *time < generation.load_time().max(coverage_start));
-        let to = match generation.unload_time() {
-            Some(unload) => times.partition_point(|(_, time)| *time < unload),
-            None => times.len(),
+    live: &mut Vec<usize>,
+    index: &HashMap<u64, AddressGenerations>,
+    generations: &[&KernelDynamicSymbol],
+    coverage_start: u64) {
+    live.clear();
+    for (state, (address, time)) in states.iter_mut().zip(ip_times) {
+        let Some(candidates) = index.get(address) else {
+            continue;
         };
-        if from < to {
-            states[first + from..first + to].fill(Some(gen_index));
-            live = true;
+        /* Generations are ordered by load time, so both bounds are prefixes. */
+        let hi = candidates.generations.partition_point(|gen_index| {
+            generations[*gen_index].load_time().max(coverage_start) <= *time
+        });
+        let lo = candidates.max_unload[..hi].partition_point(|unload| *unload <= *time);
+        for gen_index in &candidates.generations[lo..hi] {
+            if generations[*gen_index].unload_time().map_or(true, |unload| unload > *time) {
+                *state = Some(*gen_index);
+                live.push(*gen_index);
+            }
         }
-        first = end;
     }
-
-    live
+    live.sort_unstable();
+    live.dedup();
 }
 
 #[cfg(target_os = "linux")]
@@ -1814,6 +1847,7 @@ impl ExportMachineOSHooks for ExportMachine {
         let dynamic_addrs: HashSet<u64> = all_addrs.iter().copied()
             .filter(|addr| dynamic_ranges.any_contains(*addr))
             .collect();
+        let address_generations = index_address_generations(&all_addrs, &generations);
 
         let vmlinux_id = self.strings.to_id("vmlinux");
         let bpf_id = self.strings.to_id("[bpf]");
@@ -1901,7 +1935,8 @@ impl ExportMachineOSHooks for ExportMachine {
 
             states.clear();
             states.resize(ip_times.len(), None);
-            emitted.clear();
+            resolve_live_kernel_samples(&ip_times, &mut states, &mut emitted,
+                &address_generations, &generations, self.os.bpf_lifecycle_start);
 
             /*
              * Each generation becomes a mapping scoped to its load time.
@@ -1912,52 +1947,49 @@ impl ExportMachineOSHooks for ExportMachine {
              * are added, so readers that resolve by address without time
              * do not see code the process never ran.
              */
-            for (gen_index, generation) in generations.iter().enumerate() {
+            for &gen_index in &emitted {
+                let generation = generations[gen_index];
                 let unload_time = generation.unload_time();
-                if mark_live_kernel_samples(&ip_times, &mut states, generation, gen_index,
-                    self.os.bpf_lifecycle_start) {
-                    while used_mapping_ids.contains(&self.map_index) {
-                        self.map_index += 1;
-                    }
-                    let mapping_id = self.map_index;
-                    let filename_id = match self.strings.from_id(generation.name_id()) {
-                        Ok(name) if generation.kind() == KernelDynamicSymbolKind::Bpf ||
-                            name.starts_with("[bpf] ") => bpf_id,
-                        Ok(_) => dynamic_kernel_id,
-                        Err(err) => {
-                            warn!("Unable to resolve kernel dynamic symbol name: {}", err);
-                            dynamic_kernel_id
-                        },
-                    };
-                    let mut mapping = ExportMapping::new(
-                        generation.load_time().max(self.os.bpf_lifecycle_start),
-                        filename_id,
-                        generation.start(),
-                        generation.end(),
-                        0,
-                        false,
-                        self.map_index,
-                        UnwindType::DWARF);
-
+                while used_mapping_ids.contains(&self.map_index) {
                     self.map_index += 1;
+                }
+                let mapping_id = self.map_index;
+                let filename_id = match self.strings.from_id(generation.name_id()) {
+                    Ok(name) if generation.kind() == KernelDynamicSymbolKind::Bpf ||
+                        name.starts_with("[bpf] ") => bpf_id,
+                    Ok(_) => dynamic_kernel_id,
+                    Err(err) => {
+                        warn!("Unable to resolve kernel dynamic symbol name: {}", err);
+                        dynamic_kernel_id
+                    },
+                };
+                let mut mapping = ExportMapping::new(
+                    generation.load_time().max(self.os.bpf_lifecycle_start),
+                    filename_id,
+                    generation.start(),
+                    generation.end(),
+                    0,
+                    false,
+                    self.map_index,
+                    UnwindType::DWARF);
 
-                    mapping.add_symbol(
-                        ExportSymbol::new(
-                            generation.name_id(),
+                self.map_index += 1;
+
+                mapping.add_symbol(
+                    ExportSymbol::new(
+                        generation.name_id(),
+                        generation.start(),
+                        generation.end()));
+
+                proc.add_kernel_mapping(mapping);
+
+                if let Some(unload_time) = unload_time {
+                    proc.add_kernel_mapping_unload(
+                        ExportMappingUnload::new(
+                            unload_time,
+                            mapping_id,
                             generation.start(),
                             generation.end()));
-
-                    proc.add_kernel_mapping(mapping);
-                    emitted.push(gen_index);
-
-                    if let Some(unload_time) = unload_time {
-                        proc.add_kernel_mapping_unload(
-                            ExportMappingUnload::new(
-                                unload_time,
-                                mapping_id,
-                                generation.start(),
-                                generation.end()));
-                    }
                 }
             }
 
@@ -3669,9 +3701,11 @@ mod tests {
         }
         let ip_times: Vec<_> = (0..100_000).map(|time| (BPF_X, time)).collect();
         let mut states = vec![None; ip_times.len()];
-        for (index, generation) in symbols.symbols().iter().enumerate() {
-            assert!(mark_live_kernel_samples(&ip_times, &mut states, generation, index, 0));
-        }
+        let generations: Vec<_> = symbols.symbols().iter().collect();
+        let index = index_address_generations(&[BPF_X], &generations);
+        let mut live = Vec::new();
+        resolve_live_kernel_samples(&ip_times, &mut states, &mut live, &index, &generations, 0);
+        assert_eq!((0..1000).collect::<Vec<_>>(), live);
         for (time, state) in states.iter().enumerate() {
             let expected = if time % 100 < 50 { Some(time / 100) } else { None };
             assert_eq!(expected, *state, "time {time}");

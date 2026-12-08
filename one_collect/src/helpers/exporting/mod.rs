@@ -2017,6 +2017,28 @@ impl ExportMachine {
         let mut first = 0;
         while first < pending.len() {
             let end = first + pending[first..].partition_point(|event| event.time == pending[first].time);
+            if end - first == 1 {
+                // Nothing in a lone event's tick can reorder or resize it
+                // except a preceding manual extent for its unregister.
+                let raw = pending[first];
+                let mut event = raw;
+                if event.perf_extent_normalized && event.unregister {
+                    if let Some(len) = manual_extents.get(&(event.address, event.kind, event.name_id)) {
+                        event.len = *len;
+                    }
+                }
+                self.apply_kernel_dynamic_symbol(event);
+                manual_extents.retain(|&(address, kind, name_id), len| {
+                    self.kernel_dynamic_symbols.has_open_identity(address, *len, kind, name_id)
+                });
+                if !raw.is_perf && !raw.unregister && valid(&raw) &&
+                    self.kernel_dynamic_symbols.has_open_identity(
+                        raw.address, raw.len, raw.kind, raw.name_id) {
+                    manual_extents.insert((raw.address, raw.kind, raw.name_id), raw.len);
+                }
+                first = end;
+                continue;
+            }
             let raw_group = &pending[first..end];
             let mut group = raw_group.to_vec();
             for event in &mut group {
