@@ -24,11 +24,26 @@
 //! - Chunks that arrive before chunk 0 are buffered; when chunk 0 arrives,
 //!   buffered chunks written before it are discarded.
 //!
-//! An emission whose chunks were lost or superseded is never installed;
+//! A partial manifest completes when every slot holds a chunk, so an
+//! emission that loses chunks or is superseded doesn't complete on its own;
 //! EventSource re-sends its manifest when a session enables it and on
-//! capture-state requests.  Memory and lifetime are bounded by
-//! per-manifest, global, idle-time and absolute-age limits, which also
-//! cover chunks waiting for chunk 0.
+//! capture-state requests.
+//!
+//! The envelope doesn't identify the emission, so ordering can't detect a
+//! splice of two emissions with the same header: if the last chunks of one
+//! and the first chunks of the next are lost or delivered late, the
+//! remaining chunks fill every slot in timestamp order and complete.  An
+//! EventSource sends the same bytes in every emission, and an equal chunk
+//! count means an equal chunk size, so splicing two of its emissions
+//! reproduces its manifest exactly.  A splice of two different manifests
+//! (an EventSource replaced on the same thread by one with another layout
+//! and the same chunk count) is usually malformed, and a rejected manifest
+//! leaves the process's binding unchanged.  If the newer emission's first
+//! chunks were only delayed, that emission can't complete, since the splice
+//! took its last chunks.
+//!
+//! Memory and lifetime are bounded by per-manifest, global, idle-time and
+//! absolute-age limits, which also cover chunks waiting for chunk 0.
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
