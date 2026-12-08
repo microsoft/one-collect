@@ -290,11 +290,10 @@ Among overlapping live mappings, the most recently replayed load takes precedenc
 
 **NetTrace.** Unloads are written as the `Universal.System` event `ProcessMappingUnload` (stable ID 6). The payload holds three varints: mapping ID, start address, and inclusive end address. Readers that understand this event, such as newer TraceEvent/PerfView, resolve samples by time. Older readers ignore the unknown event and use each mapping's final state, so in opt-in traces they can attribute samples to a later program that reused the same address. This event is emitted only when BPF symbols are opted in.
 
-**Loss handling.** Attribution prefers unknown frames over stale or wrong names:
+**Loss handling.** Attribution is best effort:
 
-- **Lifecycle records lost.** If ring loss can include lifecycle records, or a KSYMBOL record is malformed, dynamic lifetimes and final symbols outside core kernel text are discarded. Core text symbols remain available when `/proc/kallsyms` provides valid `_stext` and `_etext` bounds; otherwise kernel symbols remain unknown. Terminal loss is detected through `PERF_FORMAT_LOST`, where available.
+- **Lifecycle records lost.** Ring loss and malformed KSYMBOL records are counted as lost events, which NetTrace writes as sequence-number gaps so readers know the trace is incomplete. Symbols are still resolved from the records that were received, so frames near a lost load or unload may be unknown or attributed with approximate lifetimes.
 - **No lifecycle coverage.** If BPF symbols are opted in but KSYMBOL descriptors could not be opened, only `[bpf]` names are withheld. Kernels without KSYMBOL support fall back to final `/proc/kallsyms` names.
-- **Older kernels.** Kernels without `PERF_FORMAT_LOST` warn and remain best effort.
 - **CPU hotplug.** CPUs brought online after startup are not covered.
 
 #### Helpers System (`helpers` module)

@@ -57,7 +57,6 @@ static EMPTY: &[u8] = &[];
 pub struct AncillaryData {
     cpu: u32,
     attributes: Rc<perf_event_attr>,
-    in_process: bool,
 }
 
 impl AncillaryData {
@@ -84,10 +83,6 @@ impl AncillaryData {
     pub fn non_sampled_id_offsets(&self) -> Option<SampleIdOffsets> {
         self.attributes.non_sampled_id_offsets()
     }
-
-    pub(crate) fn is_in_process(&self) -> bool {
-        self.in_process
-    }
 }
 
 impl Clone for AncillaryData {
@@ -95,7 +90,6 @@ impl Clone for AncillaryData {
         Self {
             cpu: self.cpu,
             attributes: self.attributes.clone(),
-            in_process: self.in_process,
         }
     }
 }
@@ -230,9 +224,6 @@ pub trait PerfDataSource {
 
     #[doc(hidden)]
     fn ksymbol_coverage_start(&self) -> Option<u64> { None }
-
-    #[doc(hidden)]
-    fn ksymbol_losses(&self) -> IOResult<Option<bool>> { Ok(None) }
 
     fn add_event(
         &mut self,
@@ -714,10 +705,6 @@ impl PerfSession {
 
     pub(crate) fn ksymbol_coverage_start(&self) -> Option<u64> {
         self.source.ksymbol_coverage_start()
-    }
-
-    pub(crate) fn ksymbol_losses(&self) -> IOResult<Option<bool>> {
-        self.source.ksymbol_losses()
     }
 
     fn open_bpf_map_with_retry(
@@ -1736,7 +1723,6 @@ mod tests {
                 ancillary: AncillaryData {
                     cpu: self.cpu,
                     attributes: self.attr.clone(),
-                    in_process: false,
                 },
                 raw_data: &self.data[start .. end],
             })

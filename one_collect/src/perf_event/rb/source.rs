@@ -1035,7 +1035,7 @@ impl RingBufDataSource {
          * look up the attributes for in-process records (which use
          * identifier 0). */
         let common_attrs = Rc::new(RingBufBuilder::common_attributes());
-        self.ring_bufs.insert(0, CpuRingBuf::for_in_process(common_attrs));
+        self.ring_bufs.insert(0, CpuRingBuf::new(0, common_attrs));
 
         info!(
             "RingBufDataSource built successfully: ring_buf_count={}, reader_count={}",
@@ -1133,7 +1133,7 @@ impl RingBufDataSource {
             let remaining = cursor.remaining();
             if remaining < abi::Header::data_offset() as u64 {
                 // The record type cannot be determined from an incomplete
-                // header, so conservatively report possible lifecycle loss.
+                // header, so report it as a lost record.
                 warn!("read_time: incomplete record header, discarding remaining bytes");
                 return Some(RecordRoute::MalformedKsymbol(remaining as u16));
             }
@@ -1337,30 +1337,6 @@ impl PerfDataSource for RingBufDataSource {
 
     fn ksymbol_coverage_start(&self) -> Option<u64> {
         self.ksymbol_coverage_start
-    }
-
-    fn ksymbol_losses(&self) -> IOResult<Option<bool>> {
-        let mut checked = false;
-        let mut unavailable = false;
-        let mut lost = false;
-        for rb in self.ring_bufs.values() {
-            if !rb.is_open() || rb.attributes.flags & FLAG_KSYMBOL == 0 {
-                continue;
-            }
-            if rb.attributes.has_read_format(abi::PERF_FORMAT_LOST) {
-                checked = true;
-                lost |= rb.read_counts()?.lost != 0;
-            } else {
-                unavailable = true;
-            }
-        }
-        Ok(if lost {
-            Some(true)
-        } else if checked && !unavailable {
-            Some(false)
-        } else {
-            None
-        })
     }
 
     fn create_bpf_files(
@@ -1739,7 +1715,7 @@ mod tests {
     use super::*;
 
     use std::cell::RefCell;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::fd::{IntoRawFd, OwnedFd};
     use std::os::unix::net::UnixStream as KsymbolUnixStream;
     use std::sync::Arc;
@@ -1900,42 +1876,6 @@ mod tests {
         assert!(ring_bufs.contains_key(&1));
         assert!(!ring_bufs.contains_key(&2));
         assert!(ksymbol_buf_ids.is_empty());
-    }
-
-    #[test]
-    fn ksymbol_loss_counters_detect_terminal_loss() {
-        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records()
-            .with_lost_count().build();
-        let mut source = RingBufDataSource::new(
-            1, None, None, None, None, None, None, None, None, None);
-        let (buf, mut peer) = test_open_buf(lifecycle.attributes.clone());
-        source.ring_bufs.insert(1, buf);
-
-        for (count, expected) in [(0u64, false), (2, true)] {
-            peer.write_all(&0u64.to_ne_bytes()).unwrap();
-            peer.write_all(&1u64.to_ne_bytes()).unwrap();
-            peer.write_all(&count.to_ne_bytes()).unwrap();
-            assert_eq!(Some(expected), source.ksymbol_losses().unwrap());
-        }
-
-        let without_counter = RingBufBuilder::for_kernel().with_ksymbol_records().build();
-        let (buf, _peer) = test_open_buf(without_counter.attributes.clone());
-        source.ring_bufs.insert(2, buf);
-        peer.write_all(&[0; 24]).unwrap();
-        assert_eq!(None, source.ksymbol_losses().unwrap());
-    }
-
-    #[test]
-    fn ksymbol_loss_counter_rejects_short_reads() {
-        let lifecycle = RingBufBuilder::for_kernel().with_ksymbol_records()
-            .with_lost_count().build();
-        let mut source = RingBufDataSource::new(
-            1, None, None, None, None, None, None, None, None, None);
-        let (buf, mut peer) = test_open_buf(lifecycle.attributes.clone());
-        source.ring_bufs.insert(1, buf);
-        peer.write_all(&[0; 16]).unwrap();
-        peer.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(source.ksymbol_losses().is_err());
     }
 
     #[test]

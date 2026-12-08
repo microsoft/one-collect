@@ -266,21 +266,6 @@ impl KernelDynamicSymbols {
         !self.uncertain_ranges.is_empty()
     }
 
-    /// With known ring loss, even a same-timestamp sample can precede an
-    /// observation or follow a missing transition on another CPU.
-    pub(crate) fn discard_uncertain_lifetimes(&mut self) {
-        self.symbols.clear();
-        self.snapshots.clear();
-        self.snapshot_history.clear();
-        self.snapshot_observations.clear();
-        self.snapshot_baseline = None;
-        self.records_since_snapshot.clear();
-        self.snapshot_records_pending = false;
-        self.open.clear();
-        self.uncertain_ranges.clear();
-        self.range_index.take();
-    }
-
     pub(crate) fn reset_for_replay(&mut self) {
         self.symbols.clear();
         self.open.clear();
