@@ -375,6 +375,17 @@ fn len_prefix32_extent(slice: &[u8]) -> Option<usize> {
     Some(extent)
 }
 
+/// Returns the bytes a null-terminated UTF-16 string at the start of `slice`
+/// occupies, including its terminator.  Without a terminator the string runs
+/// to the end of `slice`, so an odd trailing byte isn't left for the next
+/// field.
+fn utf16_string_extent(slice: &[u8]) -> usize {
+    let (units, _) = slice.as_chunks::<2>();
+    units.iter()
+        .position(|unit| *unit == [0, 0])
+        .map_or(slice.len(), |i| (i + 1) * 2)
+}
+
 /// `EventField` represents a field in an event.
 /// It holds information about the field name, type, location, offset, and size.
 #[derive(Clone, PartialEq)]
@@ -692,16 +703,7 @@ impl EventFormat {
                 },
 
                 LocationType::StaticUTF16String => {
-                    let slice = &data[start..];
-                    let chunks = slice.chunks_exact(2);
-
-                    for chunk in chunks {
-                        skip_offset += 2;
-
-                        if chunk[0] == 0 && chunk[1] == 0 {
-                            break;
-                        }
-                    }
+                    skip_offset += utf16_string_extent(&data[start..]);
                 },
 
                 LocationType::StaticLenPrefixArray => {
@@ -1804,15 +1806,7 @@ impl<'a> FieldsWithData<'a> {
             },
 
             LocationType::StaticUTF16String => {
-                let chunks = self.data[start..].chunks_exact(2);
-
-                for chunk in chunks {
-                    self.skip_offset += 2;
-
-                    if chunk[0] == 0 && chunk[1] == 0 {
-                        break;
-                    }
-                }
+                self.skip_offset += utf16_string_extent(&self.data[start..]);
             },
 
             LocationType::StaticLenPrefixArray => {
@@ -3175,6 +3169,27 @@ mod tests {
 
         let range = format.get_rel_loc(rel_data, &data).unwrap();
         assert_eq!(data[8..12], data[range]);
+    }
+
+    #[test]
+    fn unterminated_utf16_string_leaves_nothing_after_it() {
+        // The odd trailing byte isn't exposed as the next field.
+        let mut format = EventFormat::new();
+        format.add_field(EventField::new(
+            "w".into(), "wstring".into(), LocationType::StaticUTF16String, 0, 0));
+        format.add_field(EventField::new(
+            "b".into(), "u8".into(), LocationType::Static, 0, 1));
+
+        let data = b"h\0i\0!";
+        let mut w = format.try_get_field_data_closure("w").unwrap();
+        let mut b = format.try_get_field_data_closure("b").unwrap();
+        assert_eq!(w(data), b"h\0i\0");
+        assert_eq!(b(data), EMPTY);
+
+        let got: Vec<&[u8]> = format.fields_with_data(data)
+            .map(|(_, bytes)| bytes)
+            .collect();
+        assert_eq!(got, vec![&b"h\0i\0"[..], EMPTY]);
     }
 
     // ── StaticLenPrefix32Array (u32-prefixed byte array) tests ──

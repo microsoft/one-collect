@@ -293,7 +293,8 @@ pub(crate) struct InbandManifestStats {
     /// chunk-count limits.
     pub oversized_chunks: u64,
     /// Complete manifests not bound because their process had already bound
-    /// a manifest emitted later (ETW delivered the older emission last).
+    /// a manifest emitted later (ETW delivered the older emission last).  A
+    /// rejected one counts in `xml_errors` instead.
     pub stale_manifests: u64,
     /// Partial manifests abandoned: replaced by a newer emission, rejected,
     /// expired, or evicted.  Chunks still waiting for chunk 0 when their

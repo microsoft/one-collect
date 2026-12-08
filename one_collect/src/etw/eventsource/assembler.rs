@@ -44,7 +44,8 @@
 //!
 //! Memory and lifetime are bounded by per-manifest, global, idle-time and
 //! absolute-age limits, which also cover chunks waiting for chunk 0.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 
 use super::envelope::{self, EnvelopeError, ManifestEnvelope};
@@ -53,7 +54,7 @@ use crate::Guid;
 
 /// Maximum size of one reassembled manifest.
 pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum `TotalChunks` accepted (bounds the per-partial slot vector).
+/// Maximum `TotalChunks` accepted (bounds the chunks one partial holds).
 pub(crate) const MAX_TOTAL_CHUNKS: u16 = 8192;
 /// Maximum number of concurrently assembling manifests (all streams).
 pub(crate) const MAX_PARTIALS: usize = 32;
@@ -127,8 +128,10 @@ enum Placement {
 
 struct Partial {
     header: ManifestEnvelope,
-    chunks: Vec<Option<Chunk>>,
-    received: u16,
+    /// Chunks held, by chunk number.  Their timestamps never decrease as the
+    /// chunk number rises: [`Partial::place`] treats a chunk that would break
+    /// that order as stale or as the start of a newer emission.
+    chunks: BTreeMap<u16, Chunk>,
     bytes: usize,
     started_at: Instant,
     last_update: Instant,
@@ -138,8 +141,7 @@ impl Partial {
     fn new(header: ManifestEnvelope, now: Instant) -> Self {
         Self {
             header,
-            chunks: (0..header.total_chunks).map(|_| None).collect(),
-            received: 0,
+            chunks: BTreeMap::new(),
             bytes: 0,
             started_at: now,
             last_update: now,
@@ -148,12 +150,20 @@ impl Partial {
 
     /// ETW timestamp of chunk 0, once it has arrived.
     fn anchor(&self) -> Option<i64> {
-        self.chunks[0].as_ref().map(|c| c.timestamp)
+        self.chunks.get(&0).map(|c| c.timestamp)
     }
 
-    /// ETW timestamp of the most recently written chunk held.
+    /// ETW timestamp of the most recently written chunk held, which is the
+    /// highest-numbered one.
     fn newest(&self) -> i64 {
-        self.chunks.iter().flatten().map(|c| c.timestamp).max().unwrap_or(i64::MIN)
+        self.chunks.last_key_value().map_or(i64::MIN, |(_, c)| c.timestamp)
+    }
+
+    /// The held chunks nearest to chunk `number` below and above it.
+    fn neighbors(&self, number: u16) -> (Option<&Chunk>, Option<&Chunk>) {
+        let below = self.chunks.range(..number).next_back().map(|(_, c)| c);
+        let above = self.chunks.range((Excluded(number), Unbounded)).next().map(|(_, c)| c);
+        (below, above)
     }
 
     /// Places a chunk with header `env` written at `timestamp`.
@@ -176,16 +186,18 @@ impl Partial {
             };
         }
 
-        let slot = usize::from(env.chunk_number);
         // One thread writes an emission's chunks in order, so a chunk written
         // before a lower-numbered chunk held is from an older emission, and
         // one written after a higher-numbered chunk held is from a newer one.
-        if self.chunks[..slot].iter().flatten().any(|c| timestamp < c.timestamp) {
+        // Held chunks are in timestamp order, so only the nearest one on each
+        // side needs checking.
+        let (below, above) = self.neighbors(env.chunk_number);
+        if below.is_some_and(|c| timestamp < c.timestamp) {
             return Placement::Stale;
         }
 
-        match &self.chunks[slot] {
-            None if self.chunks[slot + 1..].iter().flatten().any(|c| c.timestamp < timestamp) => {
+        match self.chunks.get(&env.chunk_number) {
+            None if above.is_some_and(|c| c.timestamp < timestamp) => {
                 Placement::Supersede { carry_from: Some(timestamp) }
             }
             None => Placement::Insert,
@@ -198,36 +210,64 @@ impl Partial {
         }
     }
 
-    fn insert(&mut self, slot: usize, chunk: Chunk, now: Instant) {
+    fn insert(&mut self, number: u16, chunk: Chunk, now: Instant) {
+        debug_assert!(
+            {
+                let (below, above) = self.neighbors(number);
+                below.is_none_or(|c| c.timestamp <= chunk.timestamp)
+                    && above.is_none_or(|c| chunk.timestamp <= c.timestamp)
+            },
+            "chunk {number} is out of timestamp order"
+        );
         self.bytes += chunk.bytes.len();
-        self.received += 1;
         self.last_update = now;
-        self.chunks[slot] = Some(chunk);
+        let replaced = self.chunks.insert(number, chunk);
+        debug_assert!(replaced.is_none(), "chunk {number} was already held");
     }
 
     /// Drops chunks written before `timestamp`.  Returns how many chunks and
     /// bytes were dropped.
     fn discard_older_than(&mut self, timestamp: i64) -> (u64, usize) {
-        let mut count = 0u16;
+        let mut count = 0;
         let mut bytes = 0;
-        for slot in &mut self.chunks {
-            if slot.as_ref().is_some_and(|c| c.timestamp < timestamp) {
-                bytes += slot.take().map_or(0, |c| c.bytes.len());
-                count += 1;
+        // Timestamps follow chunk order, so the older chunks come first.
+        while let Some(oldest) = self.chunks.first_entry() {
+            if oldest.get().timestamp >= timestamp {
+                break;
             }
+            bytes += oldest.remove().bytes.len();
+            count += 1;
         }
-        self.received -= count;
         self.bytes -= bytes;
-        (u64::from(count), bytes)
+        (count, bytes)
+    }
+
+    /// Replaces this partial with one for the newer emission of a chunk with
+    /// header `env`, carrying over the chunks written at or after
+    /// `carry_from` except the one that chunk replaces.  Returns the new
+    /// partial and how many chunks were dropped.
+    fn supersede(mut self, env: ManifestEnvelope, carry_from: Option<i64>, now: Instant) -> (Self, u64) {
+        let held = self.chunks.len();
+        let mut fresh = Partial::new(env, now);
+        if let Some(from) = carry_from {
+            self.discard_older_than(from);
+            if let Some(replaced) = self.chunks.remove(&env.chunk_number) {
+                self.bytes -= replaced.bytes.len();
+            }
+            fresh.chunks = self.chunks;
+            fresh.bytes = self.bytes;
+        }
+        let dropped = (held - fresh.chunks.len()) as u64;
+        (fresh, dropped)
     }
 
     fn is_complete(&self) -> bool {
-        self.received == self.header.total_chunks
+        self.chunks.len() == usize::from(self.header.total_chunks)
     }
 
     fn into_manifest(self) -> Vec<u8> {
         let mut manifest = Vec::with_capacity(self.bytes);
-        for chunk in self.chunks.into_iter().flatten() {
+        for chunk in self.chunks.into_values() {
             manifest.extend_from_slice(&chunk.bytes);
         }
         manifest
@@ -293,20 +333,10 @@ impl Assembler {
                 self.total_bytes -= old.bytes;
                 dropped += 1;
 
-                if env.total_chunks == 1 {
-                    stale += u64::from(old.received);
-                } else {
-                    let mut fresh = Partial::new(env, now);
-                    let slot = usize::from(env.chunk_number);
-                    for (i, chunk) in old.chunks.into_iter().enumerate() {
-                        let Some(chunk) = chunk else { continue };
-                        if i != slot && carry_from.is_some_and(|from| chunk.timestamp >= from) {
-                            self.total_bytes += chunk.bytes.len();
-                            fresh.insert(i, chunk, now);
-                        } else {
-                            stale += 1;
-                        }
-                    }
+                let (fresh, discarded) = old.supersede(env, carry_from, now);
+                stale += discarded;
+                if env.total_chunks > 1 {
+                    self.total_bytes += fresh.bytes;
                     self.partials.insert(key, fresh);
                 }
             }
@@ -323,7 +353,7 @@ impl Assembler {
             return self.reject(&key, dropped, stale, Reject::TooLarge);
         }
 
-        partial.insert(usize::from(env.chunk_number), Chunk { timestamp, bytes: data.into() }, now);
+        partial.insert(env.chunk_number, Chunk { timestamp, bytes: data.into() }, now);
         self.total_bytes += data.len();
 
         if partial.is_complete() {
@@ -472,6 +502,28 @@ mod tests {
         let r = add(&mut a, key(1, 1), &build_chunk(3, 0, b"aa"), now);
         assert_eq!((r.dropped, r.stale), (0, 0));
         assert_eq!(complete(r), b"aabbcc");
+        assert_eq!(a.total_bytes(), 0);
+    }
+
+    #[test]
+    fn largest_manifest_completes_with_gaps_filled_later() {
+        let now = Instant::now();
+        let mut a = Assembler::default();
+        let mut add_n = |n: u16| {
+            a.add_chunk(key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS, n, &n.to_le_bytes()), i64::from(n), now)
+        };
+
+        // Even-numbered chunks arrive first, then the odd ones fill the gaps.
+        for n in (0..MAX_TOTAL_CHUNKS).step_by(2) {
+            pending(add_n(n));
+        }
+        for n in (1..MAX_TOTAL_CHUNKS - 1).step_by(2) {
+            pending(add_n(n));
+        }
+        let manifest = complete(add_n(MAX_TOTAL_CHUNKS - 1));
+
+        let expected: Vec<u8> = (0..MAX_TOTAL_CHUNKS).flat_map(u16::to_le_bytes).collect();
+        assert_eq!(manifest, expected);
         assert_eq!(a.total_bytes(), 0);
     }
 

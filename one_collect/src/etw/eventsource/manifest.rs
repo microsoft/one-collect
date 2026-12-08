@@ -105,6 +105,8 @@ pub(crate) enum ManifestError {
     Xml(String),
     /// No `<provider>` whose `guid` matches the emitting provider.
     NoMatchingProvider,
+    /// A `<provider>` inside another `<provider>`.
+    NestedProvider,
     /// A count or length limit was exceeded.
     TooLarge(&'static str),
     /// Events are declared, but none of them can be resolved.
@@ -117,6 +119,7 @@ impl std::fmt::Display for ManifestError {
             Self::NotUtf8 => write!(f, "manifest is not valid UTF-8"),
             Self::Xml(e) => write!(f, "malformed manifest XML: {e}"),
             Self::NoMatchingProvider => write!(f, "manifest has no provider matching the emitting provider GUID"),
+            Self::NestedProvider => write!(f, "manifest has a provider inside another provider"),
             Self::TooLarge(what) => write!(f, "manifest limit exceeded: {what}"),
             Self::NoResolvableEvents => write!(f, "manifest declares events but none can be resolved"),
         }
@@ -347,7 +350,9 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
 
     let mut stack: Vec<Elem> = Vec::new();
     let mut provider_name: Option<String> = None;
-    // Whether the innermost open <provider> is the one we are collecting.
+    // Whether a <provider> is open, and whether it is the one we are
+    // collecting.
+    let mut in_provider = false;
     let mut in_matching_provider = false;
 
     let mut raw_events: Vec<RawEvent> = Vec::new();
@@ -368,6 +373,7 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
             Event::End(_) => {
                 let depth = stack.len();
                 if stack.pop() == Some(Elem::Provider) {
+                    in_provider = false;
                     in_matching_provider = false;
                 }
                 if current_template.as_ref().is_some_and(|(_, _, d)| *d == depth) {
@@ -413,12 +419,19 @@ pub(crate) fn parse(bytes: &[u8], expected: &Guid) -> Result<ProviderManifest, M
 
         match elem {
             Elem::Provider => {
+                // Providers are siblings.  Collection follows the one open
+                // provider, so a nested one would hide the rest of the
+                // selected provider's definitions.
+                if in_provider {
+                    return Err(ManifestError::NestedProvider);
+                }
                 let attrs = read_attrs(e, &reader)?;
                 let matches = provider_name.is_none()
                     && attrs.guid.as_deref().and_then(parse_guid).as_ref() == Some(expected);
                 if matches {
                     provider_name = Some(attrs.name.unwrap_or_default());
                 }
+                in_provider = !is_empty;
                 in_matching_provider = matches && !is_empty;
             }
 
@@ -867,6 +880,31 @@ mod tests {
         let m = parse(xml.as_bytes(), &Guid::from_u128(2)).unwrap();
         assert_eq!(m.name, "Mine");
         assert_eq!(m.events[&(1, 0)].name, "FromMine");
+    }
+
+    #[test]
+    fn rejects_nested_providers() {
+        let guid = Guid::from_u128(0x42);
+
+        // Nested ahead of the selected provider's definitions, so none of
+        // them would be collected.
+        for nested in [
+            r#"<provider name="Q" guid="{00000000-0000-0000-0000-000000000001}"/>"#,
+            r#"<provider name="P" guid="{00000000-0000-0000-0000-000000000042}"></provider>"#,
+        ] {
+            let xml = format!(r#"<events><provider name="P" guid="{{00000000-0000-0000-0000-000000000042}}">
+{nested}
+<events><event value="1" symbol="One" template="T"/></events>
+<templates><template tid="T"><data name="a" inType="win:UInt32"/></template></templates>
+</provider></events>"#);
+            assert_eq!(parse(xml.as_bytes(), &guid).err(), Some(ManifestError::NestedProvider), "{nested}");
+        }
+
+        // The selected provider can't sit inside another one either.
+        let xml = r#"<events><provider name="Q" guid="{00000000-0000-0000-0000-000000000001}">
+<provider name="P" guid="{00000000-0000-0000-0000-000000000042}"/>
+</provider></events>"#;
+        assert_eq!(parse(xml.as_bytes(), &guid).err(), Some(ManifestError::NestedProvider));
     }
 
     #[test]
