@@ -268,7 +268,9 @@ exporter.capture_and_resolve_symbols();
 
 Process mappings are time-scoped. A mapping is live from its load time until either a matching unload or the end of the trace. Samples resolve against the mappings that were live at the sample's timestamp, not against the final state of the process.
 
-This matters for kernel dynamic code such as BPF JIT programs and trampolines. Their addresses are reused as programs load and unload. To track them, the Linux exporter:
+This matters for kernel dynamic code such as BPF JIT programs and trampolines. Their addresses are reused as programs load and unload.
+
+BPF symbol resolution is opt-in through `ExportSettingsLinuxExt::with_bpf_symbols()` (`record-trace --bpf-symbols`). By default, no KSYMBOL descriptors are opened, no startup BPF enumeration runs, and `/proc/kallsyms` symbols tagged `[bpf]` are withheld, so BPF frames remain unknown rather than resolving to a possibly stale program. When opted in, the Linux exporter:
 
 - Opens system-wide `PERF_RECORD_KSYMBOL` descriptors before sampling starts. These record every BPF load and unload on the host, regardless of PID or CPU sampling filters. Records timestamped before coverage begins are ignored.
 - Enumerates already-loaded BPF programs at startup. This is best effort, needs sufficient privileges, and is reconciled with the KSYMBOL stream.
@@ -286,12 +288,12 @@ When several replay steps share a timestamp, they are ordered as follows:
 
 Among overlapping live mappings, the most recently replayed load takes precedence. Equal-time loads are ordered so that this precedence matches the exporter's own lookup.
 
-**NetTrace.** Unloads are written as the `Universal.System` event `ProcessMappingUnload` (stable ID 6). The payload holds three varints: mapping ID, start address, and inclusive end address. Readers that understand this event, such as newer TraceEvent/PerfView, resolve samples by time. Older readers ignore the unknown event and keep their previous behavior.
+**NetTrace.** Unloads are written as the `Universal.System` event `ProcessMappingUnload` (stable ID 6). The payload holds three varints: mapping ID, start address, and inclusive end address. Readers that understand this event, such as newer TraceEvent/PerfView, resolve samples by time. Older readers ignore the unknown event and use each mapping's final state, so in opt-in traces they can attribute samples to a later program that reused the same address. This event is emitted only when BPF symbols are opted in.
 
 **Loss handling.** Attribution prefers unknown frames over stale or wrong names:
 
 - **Lifecycle records lost.** If ring loss can include lifecycle records, or a KSYMBOL record is malformed, dynamic lifetimes and final symbols outside core kernel text are discarded. Core text symbols remain available when `/proc/kallsyms` provides valid `_stext` and `_etext` bounds; otherwise kernel symbols remain unknown. Terminal loss is detected through `PERF_FORMAT_LOST`, where available.
-- **No lifecycle coverage.** If KSYMBOL descriptors could not be opened, only `[bpf]` names are withheld.
+- **No lifecycle coverage.** If BPF symbols are opted in but KSYMBOL descriptors could not be opened, only `[bpf]` names are withheld. Kernels without KSYMBOL support fall back to final `/proc/kallsyms` names.
 - **Older kernels.** Kernels without `PERF_FORMAT_LOST` warn and remain best effort.
 - **CPU hotplug.** CPUs brought online after startup are not covered.
 

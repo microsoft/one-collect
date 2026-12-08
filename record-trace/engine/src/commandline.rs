@@ -34,6 +34,10 @@ struct Args {
     #[arg(long, help = "Capture hard page faults")]
     hard_page_faults: bool,
 
+    #[cfg(target_os = "linux")]
+    #[arg(long, help = "Resolve samples in BPF programs by tracking their load and unload lifetimes. Observes BPF activity system wide, snapshots loaded programs at startup, and emits mapping unload events that require an updated trace reader. Without this option, BPF program names are withheld.")]
+    bpf_symbols: bool,
+
     #[arg(long, help = "Display samples live")]
     live: bool,
 
@@ -111,6 +115,8 @@ pub struct RecordArgs {
     off_cpu: bool,
     soft_page_faults: bool,
     hard_page_faults: bool,
+    #[cfg(target_os = "linux")]
+    bpf_symbols: bool,
     live: bool,
     duration: Option<Duration>,
     max_memory_bytes: Option<u64>,
@@ -171,6 +177,8 @@ impl RecordArgs {
             off_cpu: command_args.off_cpu,
             soft_page_faults: command_args.soft_page_faults,
             hard_page_faults: command_args.hard_page_faults,
+            #[cfg(target_os = "linux")]
+            bpf_symbols: command_args.bpf_symbols,
             live: command_args.live,
             duration: command_args.duration.map(Duration::from_secs),
             max_memory_bytes: command_args.max_memory.map(|mb| mb.saturating_mul(1024 * 1024)),
@@ -224,6 +232,11 @@ impl RecordArgs {
         self.hard_page_faults
     }
 
+    #[cfg(target_os = "linux")]
+    pub (crate) fn bpf_symbols(&self) -> bool {
+        self.bpf_symbols
+    }
+
     pub (crate) fn live(&self) -> bool {
         self.live
     }
@@ -275,6 +288,8 @@ impl RecordArgs {
         info!("Arguments parsed: off_cpu={}", self.off_cpu);
         info!("Arguments parsed: soft_page_faults={}", self.soft_page_faults);
         info!("Arguments parsed: hard_page_faults={}", self.hard_page_faults);
+        #[cfg(target_os = "linux")]
+        info!("Arguments parsed: bpf_symbols={}", self.bpf_symbols);
         info!("Arguments parsed: live={}", self.live);
         if let Some(duration) = self.duration {
             info!("Arguments parsed: duration_secs={}", duration.as_secs());

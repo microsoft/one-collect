@@ -120,6 +120,14 @@ impl Recorder {
             settings = settings.with_hard_page_faults();
         }
 
+        #[cfg(target_os = "linux")]
+        if self.args.bpf_symbols() {
+            use one_collect::helpers::exporting::ExportSettingsLinuxExt;
+
+            debug!("BPF symbol lifetime tracking enabled");
+            settings = settings.with_bpf_symbols();
+        }
+
         let continue_recording = Arc::new(AtomicBool::new(true));
 
         // Live.

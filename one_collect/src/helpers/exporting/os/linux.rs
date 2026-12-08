@@ -695,24 +695,39 @@ pub(crate) fn default_export_settings() -> ExportSettings {
 
 pub(crate) struct OSExportSettings {
     process_fs: bool,
+    bpf_symbols: bool,
 }
 
 impl OSExportSettings {
     pub(crate) fn new() -> Self {
         Self {
             process_fs: true,
+            bpf_symbols: false,
         }
     }
 }
 
 pub trait ExportSettingsLinuxExt {
     fn without_process_fs(self) -> Self;
+
+    /// Resolves samples in BPF programs by tracking their load and unload
+    /// lifetimes. This snapshots loaded BPF programs, observes BPF activity
+    /// system wide and emits mapping unload events, which older readers
+    /// ignore. When not enabled, BPF names are withheld rather than guessed
+    /// from the final kernel symbol table.
+    fn with_bpf_symbols(self) -> Self;
 }
 
 impl ExportSettingsLinuxExt for ExportSettings {
     fn without_process_fs(self) -> Self {
         let mut clone = self;
         clone.os.process_fs = false;
+        clone
+    }
+
+    fn with_bpf_symbols(self) -> Self {
+        let mut clone = self;
+        clone.os.bpf_symbols = true;
         clone
     }
 }
@@ -2162,7 +2177,7 @@ impl ExportBuilderHelp for RingBufSessionBuilder {
             .with_comm_records()
             .with_task_records();
 
-        if ksymbol_records_supported() {
+        if settings.os.bpf_symbols && ksymbol_records_supported() {
             kernel = kernel.with_ksymbol_records();
             if perf_format_lost_supported() {
                 kernel = kernel.with_lost_count();
@@ -2680,6 +2695,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
         let settings = self.settings()?;
+        let bpf_symbols = settings.os.bpf_symbols;
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
 
@@ -2717,18 +2733,18 @@ impl UniversalExporterOSHooks for UniversalExporter {
             std::thread::scope(|scope| -> anyhow::Result<()> {
                 let cancellation = BpfSnapshotCancellation(Arc::new(AtomicBool::new(false)));
                 let coverage_start = session.ksymbol_coverage_start();
-                let system_wide_ksymbols =
+                let system_wide_ksymbols = bpf_symbols &&
                     session.has_system_wide_ksymbols() && coverage_start.is_some();
                 {
                     let mut machine = exporter.borrow_mut();
-                    machine.os.bpf_lifecycle_unavailable =
-                        ksymbol_records_supported() && !system_wide_ksymbols;
+                    machine.os.bpf_lifecycle_unavailable = !bpf_symbols ||
+                        (ksymbol_records_supported() && !system_wide_ksymbols);
                     machine.os.bpf_lifecycle_tracking = system_wide_ksymbols;
                     machine.os.bpf_lifecycle_start = coverage_start.unwrap_or(0);
                 }
                 /* Capture environment while perf rings are being consumed. */
                 let capture_environment = session.capture_environment_job();
-                if !system_wide_ksymbols && ksymbol_records_supported() {
+                if bpf_symbols && !system_wide_ksymbols && ksymbol_records_supported() {
                     warn!("Skipping BPF snapshot because system-wide kernel symbol \
                         lifecycle collection was unavailable");
                 }
@@ -4137,6 +4153,19 @@ mod tests {
         let proc = machine.find_process(10).unwrap();
         let vmlinux = proc.find_mapping(0xffffffff81000000, Some(0)).unwrap();
         assert!(vmlinux.symbols().is_empty());
+    }
+
+    #[test]
+    fn bpf_lifecycle_records_require_opt_in() {
+        let mut default = RingBufSessionBuilder::new()
+            .with_exporter_events(&ExportSettings::default());
+        let kernel = default.take_kernel_events().unwrap();
+        assert!(kernel.ksymbol_only().is_none());
+
+        let mut opted_in = RingBufSessionBuilder::new()
+            .with_exporter_events(&ExportSettings::default().with_bpf_symbols());
+        let kernel = opted_in.take_kernel_events().unwrap();
+        assert_eq!(ksymbol_records_supported(), kernel.ksymbol_only().is_some());
     }
 
     #[test]

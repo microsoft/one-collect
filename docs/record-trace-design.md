@@ -130,6 +130,12 @@ record-trace --on-cpu --off-cpu --output trace.nettrace
 record-trace --on-cpu --pid 42
 ```
 
+### Resolve BPF JIT Symbols (Linux)
+```bash
+record-trace --on-cpu --bpf-symbols
+```
+By default, BPF frames are left unresolved. `--bpf-symbols` tracks BPF program load/unload so samples resolve to the program loaded at sample time.
+
 ### Capture Script File
 ```bash
 record-trace --script-file script.file
