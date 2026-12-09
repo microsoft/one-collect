@@ -869,7 +869,7 @@ impl TdhDecoder {
             event_name: def.name.clone(),
             format: self.cache.inband_format(key.manifest, def.template, &def.fields, is_32bit),
             schema_id: SchemaId(0), // assigned by caller
-            provider_name: Some(provider_name.to_string()),
+            provider_name: (!provider_name.is_empty()).then(|| provider_name.to_string()),
             source: SchemaSourceKind::InbandManifest,
         };
         debug!(
@@ -2830,6 +2830,38 @@ mod tests {
             ("level", &(-2i32).to_le_bytes()[..]),
             ("after", &4321i32.to_le_bytes()[..]),
         ]);
+        let format = event.event_data.format();
+        for (name, expected) in [("color", "200 "), ("level", "-2 ")] {
+            let mut output = String::new();
+            format.try_get_field_write_closure(name).unwrap()(&mut output, &payload);
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn inband_empty_provider_name_allows_fallback_and_traits_override() {
+        for name_attr in ["", r#"name="""#, r#"name="ManifestProvider""#] {
+            let mut decoder = TdhDecoder::new();
+            let xml = format!(r#"<events><provider {name_attr} guid="{{369e340b-d54c-5d95-1211-b7a318f16882}}">
+<events><event value="1" symbol="E"/></events></provider></events>"#);
+            feed_manifest(&mut decoder, TEST_PROVIDER, 10, xml.as_bytes(), 1);
+            let mut record = es_record(TEST_PROVIDER, 10, (1, 0, 0, 0), &[]);
+            let event = decoder.decode(&record).unwrap();
+            let expected = if name_attr == r#"name="ManifestProvider""# { Some("ManifestProvider") } else { None };
+            assert_eq!(event.provider_name, expected);
+            let schema_id = event.schema_id;
+
+            let traits = b"\x10\x00TraitProvider\0";
+            let mut item: EVENT_HEADER_EXTENDED_DATA_ITEM = unsafe { std::mem::zeroed() };
+            item.ExtType = EVENT_HEADER_EXT_TYPE_PROV_TRAITS as u16;
+            item.DataSize = traits.len() as u16;
+            item.DataPtr = traits.as_ptr() as u64;
+            record.ExtendedDataCount = 1;
+            record.ExtendedData = &mut item;
+            let event = decoder.decode(&record).unwrap();
+            assert_eq!(event.provider_name, Some("TraitProvider"));
+            assert_eq!(event.schema_id, schema_id);
+        }
     }
 
     #[test]
@@ -2995,11 +3027,6 @@ mod tests {
             assert!(matches!(decoder.decode(&record), Err(TdhDecodeError::InbandManifest)));
         };
 
-        let mut decoder = TdhDecoder::new();
-        send(&mut decoder, manifest("win:UInt32"), 10);
-        // A different manifest written later: the PID was reused.
-        send(&mut decoder, manifest("win:UInt64"), 20);
-
         let payload = 5u64.to_le_bytes();
         let event_at = |at: i64| {
             let mut record = es_record(TEST_PROVIDER, 10, (1, 0, 0, 0), &payload);
@@ -3007,10 +3034,20 @@ mod tests {
             record
         };
 
-        // Written by the previous process, delivered after the new manifest:
-        // it isn't decoded with the new layout.
-        assert!(matches!(decoder.decode(&event_at(15)), Err(TdhDecodeError::NotFound)));
-        assert_eq!(decoder.decode(&event_at(25)).unwrap().event_data.format().fields()[0].size, 8);
+        for old_completes_first in [true, false] {
+            let mut decoder = TdhDecoder::new();
+            if old_completes_first {
+                send(&mut decoder, manifest("win:UInt32"), 10);
+                send(&mut decoder, manifest("win:UInt64"), 20);
+            } else {
+                send(&mut decoder, manifest("win:UInt64"), 20);
+                // Cache the new layout before the late conflict arrives.
+                assert!(decoder.decode(&event_at(25)).is_ok());
+                send(&mut decoder, manifest("win:UInt32"), 10);
+            }
+            assert!(matches!(decoder.decode(&event_at(15)), Err(TdhDecodeError::NotFound)));
+            assert_eq!(decoder.decode(&event_at(25)).unwrap().event_data.format().fields()[0].size, 8);
+        }
     }
 
     #[test]

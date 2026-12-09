@@ -17,7 +17,11 @@ if (args.Length >= 2 && args[0] == "emit")
 {
     if (args.Length >= 3 && args[2] == "wait")
     {
-        Console.ReadLine();
+        if (Console.ReadLine() is null)
+        {
+            Console.Error.WriteLine("stdin closed before the wait gate was released");
+            Environment.Exit(1);
+        }
     }
     Emitter.Run(int.Parse(args[1]));
     return;

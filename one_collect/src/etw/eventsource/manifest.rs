@@ -191,7 +191,7 @@ fn read_attrs(e: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<Attrs, Manif
 
     for attr in e.attributes() {
         let attr = attr.map_err(|e| ManifestError::Xml(e.to_string()))?;
-        let slot = match attr.key.local_name().as_ref() {
+        let slot = match attr.key.as_ref() {
             b"name" => &mut attrs.name,
             b"guid" => &mut attrs.guid,
             b"value" => &mut attrs.value,
@@ -279,10 +279,11 @@ fn map_in_type(in_type: &str) -> Option<i32> {
 /// supported layout.  The manifest doesn't say how an event was written, so
 /// a provider that writes such an enum at its declared width through
 /// `WriteEventCore` is decoded incorrectly from that field on.
+/// `ManifestBuilder` uses unsigned types even for signed narrow enums;
+/// all widened 8- and 16-bit enum values fit in a signed 32-bit integer.
 fn enum_kind(in_type: &str) -> FieldKind {
     match in_type {
-        "win:UInt8" | "win:UInt16" => FieldKind::InType(TDH_INTYPE_UINT32),
-        "win:Int8" | "win:Int16" => FieldKind::InType(TDH_INTYPE_INT32),
+        "win:UInt8" | "win:UInt16" | "win:Int8" | "win:Int16" => FieldKind::InType(TDH_INTYPE_INT32),
         _ => map_in_type(in_type).map_or(FieldKind::Unsupported, FieldKind::InType),
     }
 }
@@ -631,6 +632,30 @@ mod tests {
     }
 
     #[test]
+    fn qualified_attributes_do_not_populate_schema_slots() {
+        let xml = r#"<events xmlns:ext="urn:extension">
+<provider name="P" guid="{00000000-0000-0000-0000-000000000042}"
+ ext:name="Wrong" ext:guid="{00000000-0000-0000-0000-000000000001}">
+<events><event value="1" symbol="One" template="T" ext:template="Missing"/></events>
+<templates><template tid="T">
+ <data name="v" inType="win:UInt32" ext:inType="win:UInt64"/>
+</template></templates>
+</provider></events>"#;
+        let m = parse(xml.as_bytes(), &Guid::from_u128(0x42)).unwrap();
+        assert_eq!(m.name, "P");
+        assert_eq!(*m.events[&(1, 0)].fields, vec![data("v", "win:UInt32")]);
+
+        let qualified_only = xml.replace(
+            r#"guid="{00000000-0000-0000-0000-000000000042}""#,
+            r#"ext:other="{00000000-0000-0000-0000-000000000042}""#,
+        );
+        assert_eq!(
+            parse(qualified_only.as_bytes(), &Guid::from_u128(1)).err(),
+            Some(ManifestError::NoMatchingProvider),
+        );
+    }
+
+    #[test]
     fn parses_all_scalar_types() {
         let m = parse_test_manifest();
         let ev = &m.events[&(1, 0)];
@@ -725,7 +750,7 @@ mod tests {
         let fields = &m.events[&(1, 0)].fields;
         let kinds: Vec<_> = fields.iter().map(|f| f.kind.clone()).collect();
         assert_eq!(kinds, vec![
-            FieldKind::InType(TDH_INTYPE_UINT32),
+            FieldKind::InType(TDH_INTYPE_INT32),
             FieldKind::InType(TDH_INTYPE_INT32),
             FieldKind::InType(TDH_INTYPE_UINT8),
             FieldKind::InType(TDH_INTYPE_INT32),

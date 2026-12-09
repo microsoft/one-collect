@@ -26,7 +26,9 @@ In `emit` mode, the fixture also calls `EventSource.Write("MixedTl", ...)`. This
 emits a self-describing (TraceLogging) event from the same provider, which covers
 the mixed-mode case. With `emit <seconds> wait`, the fixture creates its
 EventSource, which sends the manifest, only after a line arrives on stdin, so the
-live test can record the fixture's process ID first.
+live test can record the fixture's process ID first. An empty line releases the
+gate; closing stdin without sending a line exits nonzero without creating the
+EventSource.
 
 ## Regenerating the manifest
 

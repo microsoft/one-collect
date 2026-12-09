@@ -20,13 +20,12 @@
 //! (same GUID, different layouts), and any process can write manifest chunks
 //! under any provider GUID.  A manifest is therefore bound to the
 //! `(provider GUID, process ID)` that sent it and used only for that
-//! process's events.  A process's manifest only changes with its code, so
-//! its re-sends are identical and its first manifest applies to all of its
-//! events.  A different manifest emitted after the bound one means the PID
-//! was reused: the binding moves to it, and the process's events written
-//! before it aren't decoded with it, since the previous process wrote them.
-//! A different manifest emitted before the bound one was delivered late and
-//! is dropped.  Manifests are interned by content, so identical manifests
+//! process's events.  Its first manifest applies to all of its events until
+//! a different layout is observed (PID reuse or a replacement EventSource).
+//! The newest observed emission determines the active layout. A validated
+//! older conflict is not installed, but establishes a lower timestamp bound
+//! for using the active layout; earlier records fall back to TDH.
+//! Manifests are interned by content, so identical manifests
 //! (the common case) share one [`ManifestId`] and one set of cached schemas.
 //!
 //! [`TdhDecoder`]: crate::etw::tdh::TdhDecoder
@@ -84,13 +83,13 @@ struct Interned {
 struct Binding {
     manifest: ManifestId,
     last_used: u64,
-    /// ETW timestamp of the emission that bound `manifest`.  A different
-    /// manifest emitted before it was delivered late and is dropped.
+    /// Earliest retained emission of the active layout after any known conflict.
     bound_at: i64,
-    /// Whether `manifest` replaced a different one, meaning the PID was
-    /// reused.  The process's events written before `bound_at` then belong
-    /// to the previous process and aren't decoded with `manifest`; a
-    /// process's first manifest applies to all of its events.
+    /// Latest observed emission of the active layout, including re-sends.
+    latest_emission: i64,
+    /// Whether a different valid layout has been observed. Events before
+    /// `bound_at` then cannot safely use this layout; without a conflict,
+    /// a process's first manifest applies to all of its events.
     pid_reused: bool,
 }
 
@@ -170,8 +169,8 @@ impl InbandManifestStore {
 
     /// Returns the manifest the emitting process sent, if that manifest
     /// defines `(id, version)`.  Events from other processes never use it,
-    /// and neither do events written before it replaced a different manifest
-    /// (PID reuse): the previous process wrote those.
+    /// and neither do events predating its boundary after a different valid
+    /// layout has been observed (PID reuse or a replacement EventSource).
     pub(crate) fn resolve(
         &mut self,
         provider: Guid,
@@ -217,18 +216,6 @@ impl InbandManifestStore {
     }
 
     fn install(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, emitted_at: i64) {
-        // A different manifest emitted before the bound one was delivered
-        // late (ETW delivered its chunks after the bound one's).
-        let late = self.by_process.get(&(provider, pid)).is_some_and(|binding| {
-            emitted_at < binding.bound_at
-                && self.manifests.get(&binding.manifest).is_some_and(|m| *m.bytes != *bytes)
-        });
-        if late {
-            self.stats.stale_manifests += 1;
-            debug!(pid, "late EventSource manifest emission dropped");
-            return;
-        }
-
         let mut hasher = XxHash64::with_seed(0);
         hasher.write(&bytes);
         let hash = hasher.finish();
@@ -239,6 +226,27 @@ impl InbandManifestStore {
     /// emitting process to it.  Split from [`Self::install`] so tests can
     /// force hash collisions.
     fn install_hashed(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, hash: u64, emitted_at: i64) {
+        let late = self.by_process.get(&(provider, pid)).is_some_and(|binding| {
+            emitted_at < binding.latest_emission
+                && self.manifests.get(&binding.manifest).is_some_and(|m| *m.bytes != *bytes)
+        });
+        if late {
+            if self.parse_manifest(provider, pid, &bytes).is_none() {
+                return;
+            }
+            if let Some(binding) = self.by_process.get_mut(&(provider, pid)) {
+                binding.pid_reused = true;
+                if emitted_at >= binding.bound_at {
+                    // The conflict lies between active-layout emissions.
+                    // Only the latest one is known to follow the conflict.
+                    binding.bound_at = binding.latest_emission;
+                }
+            }
+            self.stats.stale_manifests += 1;
+            debug!(pid, "late EventSource manifest emission dropped");
+            return;
+        }
+
         let existing = self.by_hash
             .get(&(provider, hash))
             .and_then(|ids| ids.iter().copied().find(|id| {
@@ -304,12 +312,19 @@ impl InbandManifestStore {
             // A re-send of the bound manifest.
             Some(binding) if binding.manifest == id => {
                 binding.last_used = tick;
+                binding.latest_emission = binding.latest_emission.max(emitted_at);
                 return;
             }
             // A different manifest emitted later: the PID was reused.
             Some(binding) => {
                 let old = binding.manifest;
-                *binding = Binding { manifest: id, last_used: tick, bound_at: emitted_at, pid_reused: true };
+                *binding = Binding {
+                    manifest: id,
+                    last_used: tick,
+                    bound_at: emitted_at,
+                    latest_emission: emitted_at,
+                    pid_reused: true,
+                };
                 Some(old)
             }
             None => {
@@ -317,6 +332,7 @@ impl InbandManifestStore {
                     manifest: id,
                     last_used: tick,
                     bound_at: emitted_at,
+                    latest_emission: emitted_at,
                     pid_reused: false,
                 });
                 None
@@ -620,22 +636,61 @@ mod tests {
         };
         let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
 
-        // The bound manifest (written at 20) completes before a different one
-        // written at 10, which is dropped.  The first manifest still applies
-        // to all of the process's events.
+        // The older layout completes after the newer one. Its validated
+        // emission proves earlier events must not use the newer layout.
         emit(&mut store, &variant_manifest("new"), 20);
         emit(&mut store, &variant_manifest("old"), 10);
-        let new = resolve_at(&mut store, 5).expect("first manifest applies to all events");
+        assert_eq!(resolve_at(&mut store, 5), None);
+        assert_eq!(resolve_at(&mut store, 15), None);
+        let new = resolve_at(&mut store, 20).unwrap();
         assert_eq!(field_name(&store, new), "new");
         assert_eq!(store.stats().stale_manifests, 1);
-        assert_eq!(store.stats().manifests_interned, 1, "the late manifest isn't parsed");
+        assert_eq!(store.stats().manifests_interned, 1, "the late manifest isn't retained");
 
-        // Re-sends of the bound manifest change nothing, whenever they were
-        // written.
+        // Re-sends must not erase the conflict boundary.
         emit(&mut store, &variant_manifest("new"), 5);
         emit(&mut store, &variant_manifest("new"), 30);
-        assert_eq!(resolve_at(&mut store, 5), Some(new));
+        assert_eq!(resolve_at(&mut store, 5), None);
+        assert_eq!(resolve_at(&mut store, 20), Some(new));
         assert_eq!(store.stats().stale_manifests, 1);
+    }
+
+    #[test]
+    fn invalid_late_manifests_do_not_restrict_eligibility() {
+        let mut store = InbandManifestStore::default();
+        store.install(TEST_PROVIDER, 1, variant_manifest("new").into_bytes(), 20);
+        let id = store.resolve(TEST_PROVIDER, 1, 1, 0, 5).unwrap();
+        for xml in [
+            "<events><provider".to_string(),
+            variant_manifest("wrong_provider").replace("369e340b", "469e340b"),
+        ] {
+            store.install(TEST_PROVIDER, 1, xml.into_bytes(), 10);
+            assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0, 5), Some(id));
+        }
+        assert_eq!(store.stats().xml_errors, 2);
+        assert_eq!(store.stats().stale_manifests, 0);
+    }
+
+    #[test]
+    fn latest_resend_prevents_late_conflict_from_replacing_active_layout() {
+        let mut store = InbandManifestStore::default();
+        store.install(TEST_PROVIDER, 1, variant_manifest("active").into_bytes(), 10);
+        let active = store.resolve(TEST_PROVIDER, 1, 1, 0, 5).unwrap();
+        store.install(TEST_PROVIDER, 1, variant_manifest("active").into_bytes(), 30);
+        store.install(TEST_PROVIDER, 1, variant_manifest("active").into_bytes(), 5);
+        store.install(TEST_PROVIDER, 1, variant_manifest("intervening").into_bytes(), 20);
+
+        assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0, 15), None);
+        assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0, 25), None);
+        assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0, 30), Some(active));
+        assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0, 35), Some(active));
+        assert_eq!(store.stats().stale_manifests, 1);
+        assert_eq!(store.manifest_count(), 1);
+
+        store.install(TEST_PROVIDER, 1, variant_manifest("next").into_bytes(), 40);
+        let next = store.resolve(TEST_PROVIDER, 1, 1, 0, 40).unwrap();
+        assert_eq!(field_name(&store, next), "next");
+        assert_eq!(store.resolve(TEST_PROVIDER, 1, 1, 0, 35), None);
     }
 
     #[test]

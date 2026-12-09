@@ -2091,9 +2091,12 @@ fn es_small_enums_payload() -> Vec<u8> {
 
 fn assert_es_small_enums(captured: &[CapturedEvent]) {
     let ev = es_find(captured, "SmallEnums");
-    assert_schema(ev, &["color", "level", "after"], &["u32", "u32", "s32"], "EventSource SmallEnums");
+    assert_schema(ev, &["color", "level", "after"], &["s32", "s32", "s32"], "EventSource SmallEnums");
     assert_eq!(u32::from_le_bytes(exact::<4>(ev, "color")), u32::from(ES_BYTE_COLOR));
     assert_eq!(i32::from_le_bytes(exact::<4>(ev, "level")), i32::from(ES_SHORT_LEVEL));
+    let mut output = String::new();
+    ev.format.try_get_field_write_closure("level").unwrap()(&mut output, &ev.payload);
+    assert_eq!(output, format!("{ES_SHORT_LEVEL} "));
     // Proves both enums were read as 4 bytes.
     assert_eq!(i32::from_le_bytes(exact::<4>(ev, "after")), ES_SMALL_AFTER);
 }
@@ -2227,7 +2230,7 @@ fn tdh_decodes_live_dotnet_eventsource() {
         "RequestStart", "RequestStop", "Versioned", "SmallEnums", "MixedTl",
     ];
 
-    let Ok(fixture) = std::env::var("ONE_COLLECT_ES_FIXTURE") else {
+    let Some(fixture) = std::env::var_os("ONE_COLLECT_ES_FIXTURE") else {
         eprintln!("SKIP tdh_decodes_live_dotnet_eventsource: ONE_COLLECT_ES_FIXTURE is not set");
         return;
     };
@@ -2258,7 +2261,7 @@ fn tdh_decodes_live_dotnet_eventsource() {
                 }
                 *child_cb.lock().unwrap() = Some(KillOnDrop(c));
             }
-            Err(e) => eprintln!("WARN: failed to start {fixture}: {e}"),
+            Err(e) => eprintln!("WARN: failed to start {}: {e}", std::path::Path::new(&fixture).display()),
         }
     });
 
