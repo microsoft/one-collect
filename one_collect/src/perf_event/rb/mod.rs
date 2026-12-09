@@ -131,6 +131,8 @@ pub(crate) fn cgroup_sample_supported() -> bool {
 
     dummy_attr_supported(
         &attr,
+        0,  /* pid: calling process */
+        -1, /* cpu: any */
         "PERF_SAMPLE_CGROUP unsupported; cgroup ids will not be recorded")
 }
 
@@ -146,14 +148,22 @@ pub(crate) fn ksymbol_records_supported() -> bool {
         .. Default::default()
     };
 
+    /*
+     * Probe system-wide on one CPU: a task-scoped KSYMBOL event flips a
+     * static key and waits for RCU on close, costing up to ~100 ms.
+     */
     dummy_attr_supported(
         &attr,
+        -1, /* pid: all */
+        0,  /* cpu: 0 */
         "PERF_RECORD_KSYMBOL unsupported; symbols of BPF programs unloaded \
          before trace finalization will be unknown")
 }
 
 fn dummy_attr_supported(
     attr: &perf_event_attr,
+    pid: i32,
+    cpu: i32,
     unsupported_warning: &str) -> bool {
     // SAFETY: `attr` is the fully initialized perf_event_attr that
     // outlives the call. The syscall only reads through the pointer
@@ -162,8 +172,8 @@ fn dummy_attr_supported(
         syscall(
             SYS_perf_event_open,
             attr as *const perf_event_attr as usize,
-            0,                /* pid: calling process */
-            (-1i32) as usize, /* cpu: any */
+            pid as usize,
+            cpu as usize,
             (-1i32) as usize, /* group_fd: none */
             0)
     };

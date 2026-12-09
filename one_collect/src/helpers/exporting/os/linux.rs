@@ -1570,31 +1570,69 @@ fn kernel_dynamic_module(kind: KernelDynamicSymbolKind, name: &str) -> &'static 
     }
 }
 
-/* Generations containing each sampled dynamic address, in generation order. */
+/*
+ * Generations containing each sampled address, in generation order, stored
+ * as flat runs indexed by the address's position in the sorted address set.
+ */
 #[cfg(target_os = "linux")]
-struct AddressGenerations {
-    generations: Vec<usize>,
-    /* Latest unload among each prefix; None once any is still open. */
-    max_unload: Vec<Option<u64>>,
+struct AddressGenerations<'a> {
+    addrs: &'a [u64],
+    offsets: Vec<u32>,
+    generations: Vec<u32>,
+    /* Latest unload among each run prefix; u64::MAX once any is still open. */
+    max_unload: Vec<u64>,
 }
 
 #[cfg(target_os = "linux")]
-fn index_address_generations(
-    addrs: &[u64],
-    generations: &[&KernelDynamicSymbol]) -> HashMap<u64, AddressGenerations> {
-    let mut index: HashMap<u64, AddressGenerations> = HashMap::new();
+impl AddressGenerations<'_> {
+    fn get(&self, address: u64) -> Option<(&[u32], &[u64])> {
+        let position = self.addrs.binary_search(&address).ok()?;
+        let run = self.offsets[position] as usize..self.offsets[position + 1] as usize;
+        if run.is_empty() {
+            None
+        } else {
+            Some((&self.generations[run.clone()], &self.max_unload[run]))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn index_address_generations<'a>(
+    addrs: &'a [u64],
+    generations: &[&KernelDynamicSymbol]) -> AddressGenerations<'a> {
+    let range = |generation: &KernelDynamicSymbol| {
+        addrs.partition_point(|addr| *addr < generation.start())..
+            addrs.partition_point(|addr| *addr <= generation.end())
+    };
+    let mut offsets = vec![0u32; addrs.len() + 1];
+    for generation in generations {
+        for position in range(generation) {
+            offsets[position + 1] += 1;
+        }
+    }
+    for position in 0..addrs.len() {
+        offsets[position + 1] += offsets[position];
+    }
+    let total = offsets[addrs.len()] as usize;
+    let mut next = offsets.clone();
+    let mut index = AddressGenerations {
+        addrs,
+        offsets,
+        generations: vec![0; total],
+        max_unload: vec![0; total],
+    };
     for (gen_index, generation) in generations.iter().enumerate() {
-        let first = addrs.partition_point(|addr| *addr < generation.start());
-        let last = addrs.partition_point(|addr| *addr <= generation.end());
-        let unload = generation.unload_time();
-        for addr in &addrs[first..last] {
-            let entry = index.entry(*addr).or_insert_with(|| AddressGenerations {
-                generations: Vec::new(),
-                max_unload: Vec::new(),
-            });
-            let max = entry.max_unload.last().map_or(unload, |max| unload.zip(*max).map(|(a, b)| a.max(b)));
-            entry.generations.push(gen_index);
-            entry.max_unload.push(max);
+        let unload = generation.unload_time().unwrap_or(u64::MAX);
+        for position in range(generation) {
+            let slot = next[position] as usize;
+            let max = if slot == index.offsets[position] as usize {
+                unload
+            } else {
+                unload.max(index.max_unload[slot - 1])
+            };
+            index.generations[slot] = gen_index as u32;
+            index.max_unload[slot] = max;
+            next[position] += 1;
         }
     }
     index
@@ -1610,26 +1648,27 @@ fn resolve_live_kernel_samples(
     states: &mut [Option<usize>],
     live: &mut Vec<usize>,
     marks: &mut Vec<bool>,
-    index: &HashMap<u64, AddressGenerations>,
+    index: &AddressGenerations,
     generations: &[&KernelDynamicSymbol],
     coverage_start: u64) {
     live.clear();
     marks.resize(generations.len(), false);
     for (state, (address, time)) in states.iter_mut().zip(ip_times) {
-        let Some(candidates) = index.get(address) else {
+        let Some((candidates, max_unload)) = index.get(*address) else {
             continue;
         };
         /* Generations are ordered by load time, so both bounds are prefixes. */
-        let hi = candidates.generations.partition_point(|gen_index| {
-            generations[*gen_index].load_time().max(coverage_start) <= *time
+        let hi = candidates.partition_point(|gen_index| {
+            generations[*gen_index as usize].load_time().max(coverage_start) <= *time
         });
-        let lo = candidates.max_unload[..hi].partition_point(|unload| unload.is_some_and(|unload| unload <= *time));
-        for gen_index in &candidates.generations[lo..hi] {
-            if generations[*gen_index].unload_time().map_or(true, |unload| unload > *time) {
-                *state = Some(*gen_index);
-                if !marks[*gen_index] {
-                    marks[*gen_index] = true;
-                    live.push(*gen_index);
+        let lo = max_unload[..hi].partition_point(|unload| *unload != u64::MAX && *unload <= *time);
+        for gen_index in &candidates[lo..hi] {
+            let gen_index = *gen_index as usize;
+            if generations[gen_index].unload_time().map_or(true, |unload| unload > *time) {
+                *state = Some(gen_index);
+                if !marks[gen_index] {
+                    marks[gen_index] = true;
+                    live.push(gen_index);
                 }
             }
         }
@@ -1639,7 +1678,6 @@ fn resolve_live_kernel_samples(
     }
     live.sort_unstable();
 }
-
 #[cfg(target_os = "linux")]
 fn count_ambiguous_kernel_addresses(
     ip_times: &[(u64, u64)],

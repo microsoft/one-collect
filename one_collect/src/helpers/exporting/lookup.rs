@@ -24,7 +24,10 @@ impl AddressLookupItem {
 
 #[derive(Default)]
 pub(crate) struct AddressLookup {
-    lookup: Vec<AddressLookupNode>,
+    nodes: Vec<AddressLookupNode>,
+    /* Per-node runs; see AddressLookupNode::entries. */
+    by_start: Vec<(u64, u32)>,
+    by_end: Vec<(u64, u32)>,
 }
 
 struct AddressInterval {
@@ -33,36 +36,42 @@ struct AddressInterval {
     index: u32,
 }
 
+const NO_NODE: u32 = u32::MAX;
+
 struct AddressLookupNode {
     center: u64,
-    by_start: Vec<(u64, u32)>,
-    by_end: Vec<(u64, u32)>,
-    left: Option<usize>,
-    right: Option<usize>,
+    /* Intervals containing center: by_start/by_end[entries..entries + len]. */
+    entries: u32,
+    len: u32,
+    left: u32,
+    right: u32,
 }
 
 impl AddressLookup {
-    pub(crate) fn is_empty(&self) -> bool { self.lookup.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool { self.nodes.is_empty() }
 
     pub(crate) fn clear(&mut self) {
-        self.lookup.clear();
+        self.nodes.clear();
+        self.by_start.clear();
+        self.by_end.clear();
     }
 
     pub(crate) fn visit(
         &self,
         address: u64,
         mut visit: impl FnMut(u32)) {
-        let mut next = if self.lookup.is_empty() { None } else { Some(0) };
-        while let Some(node_index) = next {
-            let node = &self.lookup[node_index];
+        let mut next = if self.nodes.is_empty() { NO_NODE } else { 0 };
+        while next != NO_NODE {
+            let node = &self.nodes[next as usize];
+            let entries = node.entries as usize..(node.entries + node.len) as usize;
             if address <= node.center {
-                for &(start, index) in &node.by_start {
+                for &(start, index) in &self.by_start[entries] {
                     if start > address { break; }
                     visit(index);
                 }
                 next = node.left;
             } else {
-                for &(end, index) in &node.by_end {
+                for &(end, index) in &self.by_end[entries] {
                     if end < address { break; }
                     visit(index);
                 }
@@ -104,44 +113,50 @@ impl AddressLookup {
         }
 
         intervals.sort_by_key(|interval| interval.start);
+        /* Flat storage keeps the retained lookup compact for many mappings. */
+        self.by_start.reserve_exact(intervals.len());
+        self.by_end.reserve_exact(intervals.len());
         self.build_node(intervals);
+        self.nodes.shrink_to_fit();
     }
 
     // Intervals arrive sorted by start; the median start balances the tree.
-    // Each interval belongs to one node, with lists sorted by start and end.
-    fn build_node(&mut self, intervals: Vec<AddressInterval>) -> Option<usize> {
+    // Each interval belongs to one node, with runs sorted by start and end.
+    fn build_node(&mut self, intervals: Vec<AddressInterval>) -> u32 {
         if intervals.is_empty() {
-            return None;
+            return NO_NODE;
         }
         let center = intervals[intervals.len() / 2].start;
+        let entries = self.by_start.len();
         let mut left = Vec::new();
         let mut right = Vec::new();
-        let mut by_start = Vec::new();
-        let mut by_end = Vec::new();
         for interval in intervals {
             if interval.end < center {
                 left.push(interval);
             } else if interval.start > center {
                 right.push(interval);
             } else {
-                by_start.push((interval.start, interval.index));
-                by_end.push((interval.end, interval.index));
+                self.by_start.push((interval.start, interval.index));
+                self.by_end.push((interval.end, interval.index));
             }
         }
-        by_end.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        self.by_end[entries..].sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-        let index = self.lookup.len();
-        self.lookup.push(AddressLookupNode {
-            center, by_start, by_end, left: None, right: None,
+        let index = self.nodes.len();
+        self.nodes.push(AddressLookupNode {
+            center,
+            entries: entries as u32,
+            len: (self.by_start.len() - entries) as u32,
+            left: NO_NODE,
+            right: NO_NODE,
         });
         let left = self.build_node(left);
         let right = self.build_node(right);
-        self.lookup[index].left = left;
-        self.lookup[index].right = right;
-        Some(index)
+        self.nodes[index].left = left;
+        self.nodes[index].right = right;
+        index as u32
     }
 }
-
 pub(crate) struct TimedAddressInterval {
     pub(crate) start: u64,
     pub(crate) end: u64,
@@ -296,7 +311,7 @@ mod tests {
         let mut lookup = AddressLookup::default();
         lookup.update(&mut items);
 
-        assert_eq!(5002, lookup.lookup.iter().map(|node| node.by_start.len()).sum::<usize>());
+        assert_eq!(5002, lookup.by_start.len());
         let mut inside = lookup.find(100).to_vec();
         inside.sort_unstable();
         assert_eq!((0..=5000).collect::<Vec<_>>(), inside);
@@ -319,10 +334,10 @@ mod tests {
         let mut lookup = AddressLookup::default();
         lookup.update(&mut items);
         assert_eq!(COUNT as usize + 1,
-            lookup.lookup.iter().map(|node| node.by_start.len()).sum::<usize>());
+            lookup.by_start.len());
         assert_eq!(COUNT as usize + 1,
-            lookup.lookup.iter().map(|node| node.by_end.len()).sum::<usize>());
-        assert!(lookup.lookup.len() <= COUNT as usize + 1);
+            lookup.by_end.len());
+        assert!(lookup.nodes.len() <= COUNT as usize + 1);
 
         for address in [0, 99, 100, 101, 2600, 5099, 5100, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
             let mut actual = lookup.find(address).to_vec();
