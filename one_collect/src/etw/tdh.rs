@@ -292,9 +292,8 @@ pub(crate) struct InbandManifestStats {
     /// Chunks rejected because their manifest would exceed the size or
     /// chunk-count limits.
     pub oversized_chunks: u64,
-    /// Complete manifests not bound because their process had already bound
-    /// a manifest emitted later (ETW delivered the older emission last).  A
-    /// rejected one counts in `xml_errors` instead.
+    /// Complete manifests dropped because their process had already bound a
+    /// different one emitted later (ETW delivered the older emission last).
     pub stale_manifests: u64,
     /// Partial manifests abandoned: replaced by a newer emission, rejected,
     /// expired, or evicted.  Chunks still waiting for chunk 0 when their
@@ -2984,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    fn late_event_from_a_replaced_eventsource_keeps_its_own_layout_out() {
+    fn event_from_before_pid_reuse_is_not_decoded_with_the_new_manifest() {
         let manifest = |ty: &str| format!(r#"<events><provider name="P" guid="{{369e340b-d54c-5d95-1211-b7a318f16882}}">
 <events><event value="1" symbol="E" template="T"/></events>
 <templates><template tid="T"><data name="v" inType="{ty}"/></template></templates>
@@ -2998,7 +2997,7 @@ mod tests {
 
         let mut decoder = TdhDecoder::new();
         send(&mut decoder, manifest("win:UInt32"), 10);
-        // The process replaces its EventSource with a different layout.
+        // A different manifest written later: the PID was reused.
         send(&mut decoder, manifest("win:UInt64"), 20);
 
         let payload = 5u64.to_le_bytes();
@@ -3008,8 +3007,8 @@ mod tests {
             record
         };
 
-        // Written by the old instance, delivered after the new manifest: it
-        // isn't decoded with the new layout.
+        // Written by the previous process, delivered after the new manifest:
+        // it isn't decoded with the new layout.
         assert!(matches!(decoder.decode(&event_at(15)), Err(TdhDecodeError::NotFound)));
         assert_eq!(decoder.decode(&event_at(25)).unwrap().event_data.format().fields()[0].size, 8);
     }
@@ -3033,7 +3032,7 @@ mod tests {
         };
         let slots = decoder.cache.schemas.len();
 
-        // The same process re-emits a different manifest (new build).
+        // The PID is reused by a process with a different build.
         feed_manifest(&mut decoder, TEST_PROVIDER, 10, manifest("win:UInt64").as_bytes(), 1);
         assert!(decoder.cache.inband_64.is_empty(), "old schemas purged");
         assert!(decoder.cache.inband_formats.is_empty(), "old formats purged");

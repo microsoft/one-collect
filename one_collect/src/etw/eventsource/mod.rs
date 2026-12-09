@@ -20,19 +20,14 @@
 //! (same GUID, different layouts), and any process can write manifest chunks
 //! under any provider GUID.  A manifest is therefore bound to the
 //! `(provider GUID, process ID)` that sent it and used only for that
-//! process's events.  A process's binding moves only to a manifest whose
-//! chunk 0 was written later than the bound one's, so a disposed
-//! EventSource's final re-send can't replace its successor's manifest even
-//! if ETW delivers it last.  Events written before the bound manifest's
-//! earliest known emission after the latest known emission of a different,
-//! valid manifest (the one it replaced, or an older one that ETW delivered
-//! late) aren't decoded with it, since another EventSource may have written
-//! them; a process's first manifest applies to all of its events until such
-//! a manifest is known.  A binding remembers only its manifest's most recent
-//! emissions, so if the one needed has been forgotten, a later one is used,
-//! leaving more of the process's events to registered TDH.  Manifests are
-//! interned by content, so identical manifests (the common case) share one
-//! [`ManifestId`] and one set of cached schemas.
+//! process's events.  A process's manifest only changes with its code, so
+//! its re-sends are identical and its first manifest applies to all of its
+//! events.  A different manifest emitted after the bound one means the PID
+//! was reused: the binding moves to it, and the process's events written
+//! before it aren't decoded with it, since the previous process wrote them.
+//! A different manifest emitted before the bound one was delivered late and
+//! is dropped.  Manifests are interned by content, so identical manifests
+//! (the common case) share one [`ManifestId`] and one set of cached schemas.
 //!
 //! [`TdhDecoder`]: crate::etw::tdh::TdhDecoder
 
@@ -67,8 +62,6 @@ pub(crate) const MAX_PROCESS_BINDINGS: usize = 4096;
 pub(crate) const MAX_DISTINCT_MANIFESTS: usize = 256;
 /// Maximum total raw bytes of retained manifests.
 pub(crate) const MAX_STORED_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-/// Most recent emissions of its manifest that a binding remembers.
-pub(crate) const MAX_EMISSION_HISTORY: usize = 8;
 
 /// Returns `true` for the reserved descriptor of an EventSource manifest
 /// chunk event.
@@ -91,70 +84,14 @@ struct Interned {
 struct Binding {
     manifest: ManifestId,
     last_used: u64,
-    /// ETW timestamps of the most recent known emissions of `manifest` from
-    /// this process, ascending (at most [`MAX_EMISSION_HISTORY`]).  A
-    /// manifest emitted before the last of them never replaces the binding,
-    /// even if it finishes assembling later.
-    emissions: Vec<i64>,
-    /// ETW timestamp of the latest known emission of a different, valid
-    /// manifest from this process: the one `manifest` replaced, or an older
-    /// one that ETW delivered late.
-    conflict_at: Option<i64>,
-    /// ETW timestamp from which `manifest` applies: its earliest known
-    /// emission after `conflict_at`, or `i64::MIN` without a conflict.  If
-    /// that emission is no longer in `emissions`, a later one is used, which
-    /// only leaves more of the process's events to registered TDH.
-    effective_at: i64,
-}
-
-impl Binding {
-    fn new(manifest: ManifestId, last_used: u64, emitted_at: i64, conflict_at: Option<i64>) -> Self {
-        Self {
-            manifest,
-            last_used,
-            emissions: vec![emitted_at],
-            conflict_at,
-            effective_at: if conflict_at.is_some() { emitted_at } else { i64::MIN },
-        }
-    }
-
-    /// ETW timestamp of the newest known emission of `manifest`.
-    fn emitted_at(&self) -> i64 {
-        *self.emissions.last().expect("a binding has an emission")
-    }
-
-    /// Records an emission of `manifest` written at `at`.
-    fn record_emission(&mut self, at: i64) {
-        if self.conflict_at.is_some_and(|conflict| conflict < at) && at < self.effective_at {
-            self.effective_at = at;
-        }
-
-        let Err(index) = self.emissions.binary_search(&at) else {
-            return;
-        };
-        if self.emissions.len() < MAX_EMISSION_HISTORY {
-            self.emissions.insert(index, at);
-        } else if index > 0 {
-            self.emissions.remove(0);
-            self.emissions.insert(index - 1, at);
-        }
-    }
-
-    /// Records an emission of a different, valid manifest written at `at`,
-    /// before the newest emission of `manifest`.
-    fn record_conflict(&mut self, at: i64) {
-        if self.conflict_at.is_some_and(|conflict| at <= conflict) {
-            return;
-        }
-        self.conflict_at = Some(at);
-
-        let next = self.emissions
-            .iter()
-            .copied()
-            .find(|&emission| emission > at)
-            .expect("the newest emission follows the conflict");
-        self.effective_at = self.effective_at.max(next);
-    }
+    /// ETW timestamp of the emission that bound `manifest`.  A different
+    /// manifest emitted before it was delivered late and is dropped.
+    bound_at: i64,
+    /// Whether `manifest` replaced a different one, meaning the PID was
+    /// reused.  The process's events written before `bound_at` then belong
+    /// to the previous process and aren't decoded with `manifest`; a
+    /// process's first manifest applies to all of its events.
+    pid_reused: bool,
 }
 
 #[derive(Default)]
@@ -233,9 +170,8 @@ impl InbandManifestStore {
 
     /// Returns the manifest the emitting process sent, if that manifest
     /// defines `(id, version)`.  Events from other processes never use it,
-    /// and neither do events written at `timestamp`s before the process
-    /// switched to it from a different manifest (an EventSource replaced by
-    /// one with another layout): those were written with the old layout.
+    /// and neither do events written before it replaced a different manifest
+    /// (PID reuse): the previous process wrote those.
     pub(crate) fn resolve(
         &mut self,
         provider: Guid,
@@ -249,7 +185,7 @@ impl InbandManifestStore {
         }
 
         let binding = self.by_process.get_mut(&(provider, pid))?;
-        if timestamp < binding.effective_at {
+        if binding.pid_reused && timestamp < binding.bound_at {
             return None;
         }
         self.tick += 1;
@@ -281,27 +217,15 @@ impl InbandManifestStore {
     }
 
     fn install(&mut self, provider: Guid, pid: u32, bytes: Vec<u8>, emitted_at: i64) {
-        // An emission older than the process's bound one finished late
-        // (ETW delivered its chunks after the newer emission's).
-        if let Some(binding) = self.by_process
-            .get(&(provider, pid))
-            .filter(|b| b.emitted_at() > emitted_at)
-        {
-            // A document that isn't a valid manifest for this provider shows
-            // nothing about which layout was in use.
-            let differs = self.manifests.get(&binding.manifest).is_some_and(|m| *m.bytes != *bytes);
-            if differs && self.parse_manifest(provider, pid, &bytes).is_none() {
-                return;
-            }
-
-            let binding = self.by_process.get_mut(&(provider, pid)).expect("binding checked above");
-            if differs {
-                binding.record_conflict(emitted_at);
-            } else {
-                binding.record_emission(emitted_at);
-            }
+        // A different manifest emitted before the bound one was delivered
+        // late (ETW delivered its chunks after the bound one's).
+        let late = self.by_process.get(&(provider, pid)).is_some_and(|binding| {
+            emitted_at < binding.bound_at
+                && self.manifests.get(&binding.manifest).is_some_and(|m| *m.bytes != *bytes)
+        });
+        if late {
             self.stats.stale_manifests += 1;
-            debug!(pid, "older EventSource manifest emission ignored");
+            debug!(pid, "late EventSource manifest emission dropped");
             return;
         }
 
@@ -377,18 +301,24 @@ impl InbandManifestStore {
         let tick = self.tick;
 
         let previous = match self.by_process.get_mut(&key) {
+            // A re-send of the bound manifest.
             Some(binding) if binding.manifest == id => {
                 binding.last_used = tick;
-                binding.record_emission(emitted_at);
                 return;
             }
+            // A different manifest emitted later: the PID was reused.
             Some(binding) => {
                 let old = binding.manifest;
-                *binding = Binding::new(id, tick, emitted_at, Some(binding.emitted_at()));
+                *binding = Binding { manifest: id, last_used: tick, bound_at: emitted_at, pid_reused: true };
                 Some(old)
             }
             None => {
-                self.by_process.insert(key, Binding::new(id, tick, emitted_at, None));
+                self.by_process.insert(key, Binding {
+                    manifest: id,
+                    last_used: tick,
+                    bound_at: emitted_at,
+                    pid_reused: false,
+                });
                 None
             }
         };
@@ -615,7 +545,7 @@ mod tests {
         install_single_chunk(&mut store, TEST_PROVIDER, 1, &variant_manifest("v1"));
         let v1 = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
 
-        // Same PID (e.g. PID reuse / new build) sends a different manifest.
+        // The PID is reused by a process with a different build.
         install_single_chunk(&mut store, TEST_PROVIDER, 1, &variant_manifest("v2"));
         let v2 = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
 
@@ -688,32 +618,28 @@ mod tests {
         let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
             store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
         };
+        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
 
-        // The replacement EventSource's manifest (written at 20) completes
-        // before the disposed one's final re-send (written at 10).
+        // The bound manifest (written at 20) completes before a different one
+        // written at 10, which is dropped.  The first manifest still applies
+        // to all of the process's events.
         emit(&mut store, &variant_manifest("new"), 20);
         emit(&mut store, &variant_manifest("old"), 10);
-        let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
-        assert_eq!(field_name(&store, id), "new");
+        let new = resolve_at(&mut store, 5).expect("first manifest applies to all events");
+        assert_eq!(field_name(&store, new), "new");
         assert_eq!(store.stats().stale_manifests, 1);
-        assert_eq!(store.stats().manifests_interned, 1, "the older manifest isn't stored");
+        assert_eq!(store.stats().manifests_interned, 1, "the late manifest isn't parsed");
 
-        // An identical re-send advances the binding's emission time, so an
-        // emission between the two still can't replace it.
+        // Re-sends of the bound manifest change nothing, whenever they were
+        // written.
+        emit(&mut store, &variant_manifest("new"), 5);
         emit(&mut store, &variant_manifest("new"), 30);
-        emit(&mut store, &variant_manifest("old"), 25);
-        let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
-        assert_eq!(field_name(&store, id), "new");
-        assert_eq!(store.stats().stale_manifests, 2);
-
-        // A newer emission does replace it.
-        emit(&mut store, &variant_manifest("newer"), 40);
-        let id = resolve_id(&mut store, TEST_PROVIDER, 1, 1, 0).unwrap();
-        assert_eq!(field_name(&store, id), "newer");
+        assert_eq!(resolve_at(&mut store, 5), Some(new));
+        assert_eq!(store.stats().stale_manifests, 1);
     }
 
     #[test]
-    fn events_written_before_a_replacement_manifest_do_not_use_it() {
+    fn a_later_different_manifest_means_pid_reuse() {
         let mut store = InbandManifestStore::default();
         let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
             store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
@@ -724,127 +650,19 @@ mod tests {
         emit(&mut store, &variant_manifest("old"), 10);
         let old = resolve_at(&mut store, 5).expect("first manifest applies to earlier events");
 
-        // A replacement EventSource with another layout: events written
-        // before its manifest belong to the old instance.
+        // A different manifest written later: the PID was reused, and the
+        // previous process wrote the events before it.
         emit(&mut store, &variant_manifest("new"), 20);
         assert_eq!(resolve_at(&mut store, 15), None);
         let new = resolve_at(&mut store, 25).unwrap();
         assert_ne!(old, new);
 
-        // An identical re-send doesn't move the boundary.
+        // Neither a re-send nor a late, different manifest written before the
+        // new one moves the boundary.
         emit(&mut store, &variant_manifest("new"), 30);
-        assert_eq!(resolve_at(&mut store, 25), Some(new));
-        assert_eq!(resolve_at(&mut store, 15), None);
-
-        // Neither does a late, different manifest written before the
-        // replacement.
         emit(&mut store, &variant_manifest("older"), 15);
+        assert_eq!(resolve_at(&mut store, 15), None);
         assert_eq!(resolve_at(&mut store, 25), Some(new));
-    }
-
-    #[test]
-    fn late_older_manifest_limits_the_first_binding_to_later_events() {
-        let mut store = InbandManifestStore::default();
-        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
-            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
-        };
-        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
-
-        // B (written at 20) completes first and is re-sent at 30.  As the
-        // process's first manifest, it applies to earlier events.
-        emit(&mut store, &variant_manifest("new"), 20);
-        emit(&mut store, &variant_manifest("new"), 30);
-        let new = resolve_at(&mut store, 15).expect("first manifest applies to earlier events");
-
-        // A late, older emission of the same manifest changes nothing.
-        emit(&mut store, &variant_manifest("new"), 5);
-        assert_eq!(resolve_at(&mut store, 15), Some(new));
-
-        // A different manifest written at 10: events written before B's
-        // emission at 20 may have used its layout.
-        emit(&mut store, &variant_manifest("old"), 10);
-        assert_eq!(resolve_at(&mut store, 15), None);
-        assert_eq!(resolve_at(&mut store, 20), Some(new));
-
-        // One written at 25, between B's emissions: B applies from 30.
-        emit(&mut store, &variant_manifest("other"), 25);
-        assert_eq!(resolve_at(&mut store, 27), None);
-        assert_eq!(resolve_at(&mut store, 30), Some(new));
-
-        assert_eq!(store.stats().stale_manifests, 3);
-        assert_eq!(store.stats().manifests_interned, 1, "older manifests aren't stored");
-    }
-
-    #[test]
-    fn late_older_manifest_must_be_valid_to_move_the_cutoff() {
-        let mut store = InbandManifestStore::default();
-        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
-            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
-        };
-        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
-
-        emit(&mut store, &variant_manifest("new"), 20);
-        let new = resolve_at(&mut store, 15).expect("first manifest applies to earlier events");
-
-        // Older documents that aren't valid manifests for this provider:
-        // malformed, another provider's, and one with no resolvable events.
-        emit(&mut store, "<events><provider", 10);
-        emit(&mut store, &variant_manifest("x").replace("369e340b", "469e340b"), 10);
-        emit(&mut store, &variant_manifest("x").replace(r#"template="T""#, r#"template="Missing""#), 10);
-        assert_eq!(resolve_at(&mut store, 15), Some(new));
-        assert_eq!(store.stats().xml_errors, 3);
-        assert_eq!(store.stats().stale_manifests, 0);
-
-        // A valid one moves it.
-        emit(&mut store, &variant_manifest("old"), 10);
-        assert_eq!(resolve_at(&mut store, 15), None);
-        assert_eq!(resolve_at(&mut store, 20), Some(new));
-        assert_eq!(store.stats().stale_manifests, 1);
-    }
-
-    #[test]
-    fn late_conflict_uses_the_earliest_resend_after_it() {
-        let mut store = InbandManifestStore::default();
-        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
-            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
-        };
-        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
-
-        // Bound at 20 and re-sent at 30 and 40, then a different manifest
-        // written at 25 arrives late.  The re-send at 30 shows the bound
-        // layout was in use again from then on.
-        emit(&mut store, &variant_manifest("new"), 20);
-        emit(&mut store, &variant_manifest("new"), 30);
-        emit(&mut store, &variant_manifest("new"), 40);
-        emit(&mut store, &variant_manifest("old"), 25);
-        let new = resolve_at(&mut store, 30).expect("applies from the re-send at 30");
-        assert_eq!(resolve_at(&mut store, 29), None);
-
-        // A re-send written at 27 that arrives even later moves it earlier.
-        emit(&mut store, &variant_manifest("new"), 27);
-        assert_eq!(resolve_at(&mut store, 27), Some(new));
-        assert_eq!(resolve_at(&mut store, 26), None);
-    }
-
-    #[test]
-    fn forgotten_resends_leave_a_later_cutoff() {
-        let mut store = InbandManifestStore::default();
-        let emit = |store: &mut InbandManifestStore, xml: &str, at: i64| {
-            store.ingest_chunk(TEST_PROVIDER, 1, 1, &build_chunk(1, 0, xml.as_bytes()), at, Instant::now());
-        };
-        let resolve_at = |store: &mut InbandManifestStore, at: i64| store.resolve(TEST_PROVIDER, 1, 1, 0, at);
-
-        // Emitted at 10, 20, 30, ...: the binding forgets the first two.
-        let count = MAX_EMISSION_HISTORY as i64 + 2;
-        for at in (1..=count).map(|i| i * 10) {
-            emit(&mut store, &variant_manifest("new"), at);
-        }
-
-        // The re-send at 20 followed a conflict at 15, but it's forgotten, so
-        // the manifest applies from the one at 30.
-        emit(&mut store, &variant_manifest("old"), 15);
-        assert_eq!(resolve_at(&mut store, 25), None);
-        assert!(resolve_at(&mut store, 30).is_some());
     }
 
     #[test]

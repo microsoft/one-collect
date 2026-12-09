@@ -36,11 +36,10 @@
 //! EventSource sends the same bytes in every emission, and an equal chunk
 //! count means an equal chunk size, so splicing two of its emissions
 //! reproduces its manifest exactly.  A splice of two different manifests
-//! (an EventSource replaced on the same thread by one with another layout
-//! and the same chunk count) is usually malformed, and a rejected manifest
-//! leaves the process's binding unchanged.  If the newer emission's first
-//! chunks were only delayed, that emission can't complete, since the splice
-//! took its last chunks.
+//! (which needs a reused process and thread ID and the same chunk count) is
+//! usually malformed, and a rejected manifest leaves the process's binding
+//! unchanged.  If the newer emission's first chunks were only delayed, that
+//! emission can't complete, since the splice took its last chunks.
 //!
 //! Memory and lifetime are bounded by per-manifest, global, idle-time and
 //! absolute-age limits, which also cover chunks waiting for chunk 0.
