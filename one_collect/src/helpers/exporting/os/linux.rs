@@ -2271,7 +2271,8 @@ struct BpfSnapshotFunction {
 
 #[cfg(target_os = "linux")]
 struct PinnedBpfProgram {
-    _fd: OwnedFd,
+    /* None when every function's tag identifies it in kallsyms. */
+    _fd: Option<OwnedFd>,
     functions: Vec<BpfSnapshotFunction>,
 }
 
@@ -2417,10 +2418,10 @@ fn loaded_bpf_functions(cancelled: &AtomicBool) -> Option<Vec<LoadedBpfFunction>
 }
 
 #[cfg(target_os = "linux")]
-fn loaded_bpf_functions_with(
+fn loaded_bpf_functions_with<R: BufRead + Seek>(
     cancelled: &AtomicBool,
     mut syscall: impl FnMut(libc::c_long, *mut libc::c_void, usize) -> libc::c_long,
-    mut kallsyms: Option<BufReader<File>>) -> Vec<LoadedBpfFunction> {
+    mut kallsyms: Option<R>) -> Vec<LoadedBpfFunction> {
     const BPF_PROG_GET_NEXT_ID: libc::c_long = 11;
     const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
     const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
@@ -2473,9 +2474,9 @@ fn loaded_bpf_functions_with(
         u32::from_ne_bytes(info[offset..offset + 4].try_into().unwrap())
     }
 
-    fn finish_batch(
+    fn finish_batch<R: BufRead + Seek>(
         batch: &mut Vec<PinnedBpfProgram>,
-        kallsyms: &mut Option<BufReader<File>>,
+        kallsyms: &mut Option<R>,
         functions: &mut Vec<LoadedBpfFunction>,
         cancelled: &AtomicBool) -> Option<()> {
         if batch.is_empty() {
@@ -2502,8 +2503,14 @@ fn loaded_bpf_functions_with(
         Some(())
     }
 
+    /*
+     * Each kallsyms scan costs tens of milliseconds, so only programs with a
+     * function whose tag is unknown stay pinned in batches until named. The
+     * rest are named by tag in one final scan.
+     */
     let mut functions = Vec::new();
     let mut batch = Vec::new();
+    let mut unpinned = Vec::new();
     let mut id = 0u32;
 
     loop {
@@ -2630,8 +2637,10 @@ fn loaded_bpf_functions_with(
                             });
                     }
 
-                    if !program_functions.is_empty() {
-                        batch.push(PinnedBpfProgram { _fd: fd, functions: program_functions });
+                    if program_functions.iter().all(|function| function.tag_is_known) {
+                        unpinned.push(PinnedBpfProgram { _fd: None, functions: program_functions });
+                    } else {
+                        batch.push(PinnedBpfProgram { _fd: Some(fd), functions: program_functions });
                         if batch.len() == BATCH_SIZE &&
                             finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled).is_none() {
                             return functions;
@@ -2648,6 +2657,7 @@ fn loaded_bpf_functions_with(
         }
     }
 
+    batch.append(&mut unpinned);
     let _ = finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled);
     functions
 }
@@ -3274,23 +3284,128 @@ mod tests {
                     info_count += 1;
                     let info = &mut *((*attr.cast::<InfoAttr>()).info as *mut [u8; 192]);
                     if info_count % 2 == 1 {
-                        info[104..108].copy_from_slice(&1u32.to_ne_bytes());
-                        info[108..112].copy_from_slice(&1u32.to_ne_bytes());
+                        /* A subprogram without a tag keeps the program pinned. */
+                        info[104..108].copy_from_slice(&2u32.to_ne_bytes());
+                        info[108..112].copy_from_slice(&2u32.to_ne_bytes());
                     } else {
-                        let ksyms = u64::from_ne_bytes(info[112..120].try_into().unwrap());
-                        let lens = u64::from_ne_bytes(info[120..128].try_into().unwrap());
-                        *(ksyms as *mut u64) = BPF_X + u64::from(next_count - 1) * 128;
-                        *(lens as *mut u32) = 64;
+                        let ksyms = u64::from_ne_bytes(info[112..120].try_into().unwrap()) as *mut u64;
+                        let lens = u64::from_ne_bytes(info[120..128].try_into().unwrap()) as *mut u32;
+                        for function in 0..2 {
+                            *ksyms.add(function) = BPF_X + u64::from(next_count - 1) * 256 + function as u64 * 128;
+                            *lens.add(function) = 64;
+                        }
                     }
                 },
                 _ => panic!("unexpected BPF command {cmd}"),
             }
             0
-        }, None);
-        assert_eq!(32, result.len());
+        }, None::<std::io::Cursor<Vec<u8>>>);
+        assert_eq!(64, result.len());
         assert_eq!(34, next_count);
         assert_eq!(66, info_count);
         assert_eq!(0, observers[32].read(&mut [0]).unwrap());
+    }
+
+    #[test]
+    fn tagged_bpf_programs_are_named_by_one_unpinned_kallsyms_scan() {
+        use std::io::{Cursor, Read};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        #[repr(C)]
+        struct InfoAttr { fd: u32, len: u32, info: u64 }
+
+        struct CountingReader {
+            input: Cursor<Vec<u8>>,
+            scans: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.input.read(buf) }
+        }
+        impl Seek for CountingReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.scans += 1;
+                self.input.seek(pos)
+            }
+        }
+        impl BufRead for CountingReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> { self.input.fill_buf() }
+            fn consume(&mut self, amount: usize) { self.input.consume(amount); }
+        }
+
+        const COUNT: u32 = 40;
+        let tag = |program: u32| {
+            let mut tag = [0u8; 8];
+            tag[4..].copy_from_slice(&program.to_be_bytes());
+            tag
+        };
+        let mut lines = String::new();
+        for program in 0..COUNT {
+            /* The last program unloads before the scan. */
+            if program + 1 != COUNT {
+                lines += &format!("{:016x} t bpf_prog_{:08x}{:08x}_p{} [bpf]\n",
+                    BPF_X + u64::from(program) * 128, 0, program, program);
+            }
+        }
+        let mut reader = CountingReader { input: Cursor::new(lines.into_bytes()), scans: 0 };
+
+        let cancelled = AtomicBool::new(false);
+        let mut observers = Vec::new();
+        let mut next_count = 0u32;
+        let mut info_count = 0;
+        let result = loaded_bpf_functions_with(&cancelled, |cmd, attr, _| {
+            match cmd {
+                11 => {
+                    if next_count == COUNT {
+                        unsafe { *libc::__errno_location() = libc::ENOENT; }
+                        return -1;
+                    }
+                    next_count += 1;
+                    unsafe { *(attr.cast::<u32>().add(1)) = next_count; }
+                },
+                13 => {
+                    let (pin, observer) = UnixStream::pair().unwrap();
+                    observer.set_nonblocking(true).unwrap();
+                    observers.push(observer);
+                    return pin.into_raw_fd() as libc::c_long;
+                },
+                15 => unsafe {
+                    info_count += 1;
+                    let info = &mut *((*attr.cast::<InfoAttr>()).info as *mut [u8; 192]);
+                    let program = next_count - 1;
+                    info[8..16].copy_from_slice(&tag(program));
+                    if info_count % 2 == 1 {
+                        info[104..108].copy_from_slice(&1u32.to_ne_bytes());
+                        info[108..112].copy_from_slice(&1u32.to_ne_bytes());
+                    } else {
+                        let ksyms = u64::from_ne_bytes(info[112..120].try_into().unwrap());
+                        let lens = u64::from_ne_bytes(info[120..128].try_into().unwrap());
+                        *(ksyms as *mut u64) = BPF_X + u64::from(program) * 128;
+                        *(lens as *mut u32) = 64;
+                        info[64..64 + 2].copy_from_slice(b"pn");
+                    }
+                    /* Programs are not pinned beyond their own lookup. */
+                    let last = observers.len() - 1;
+                    for observer in &mut observers[..last] {
+                        assert_eq!(0, observer.read(&mut [0]).unwrap());
+                    }
+                },
+                _ => panic!("unexpected BPF command {cmd}"),
+            }
+            0
+        }, Some(&mut reader));
+
+        assert_eq!(1, reader.scans);
+        assert_eq!(COUNT as usize, result.len());
+        for (program, function) in result.iter().enumerate() {
+            if program + 1 == COUNT as usize {
+                assert_eq!(format!("bpf_prog_{:08x}{:08x}_pn", 0, program), function.name);
+                assert!(!function.name_is_exact);
+            } else {
+                assert_eq!(format!("bpf_prog_{:08x}{:08x}_p{}", 0, program, program), function.name);
+                assert!(function.name_is_exact);
+            }
+        }
     }
 
     #[test]
@@ -3335,7 +3450,7 @@ mod tests {
         let (pin, mut observer) = UnixStream::pair().unwrap();
         observer.set_nonblocking(true).unwrap();
         let program = PinnedBpfProgram {
-            _fd: pin.into(),
+            _fd: Some(pin.into()),
             functions: [BPF_X, BPF_X + 128].into_iter().map(|start| BpfSnapshotFunction {
                 time: SEC, start, len: 64, tag: [0; 8],
                 tag_is_known: true, prog_name: "test".to_string(),
@@ -3421,7 +3536,7 @@ mod tests {
         let (pin, mut observer) = UnixStream::pair().unwrap();
         observer.set_nonblocking(true).unwrap();
         let programs = vec![PinnedBpfProgram {
-            _fd: pin.into(),
+            _fd: Some(pin.into()),
             functions: vec![
                 BpfSnapshotFunction {
                     time: 2 * SEC, start: BPF_X, len: 64, tag,
