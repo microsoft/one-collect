@@ -865,11 +865,12 @@ impl KernelDynamicSymbols {
             .max_by_key(|symbol| (symbol.load_time, symbol.load_observed))
     }
 
-    /// Whether `address` lies inside any recorded generation.
+    /// Whether `address` lies inside any recorded generation or masked
+    /// uncertain range.
     pub fn any_contains(
         &self,
         address: u64) -> bool {
-        self.symbols.iter().any(|symbol| symbol.contains(address))
+        self.range_index().any_contains(address)
     }
 
     /// Whether `address` lies inside a generation still loaded at the end
@@ -877,31 +878,17 @@ impl KernelDynamicSymbols {
     pub fn open_contains(
         &self,
         address: u64) -> bool {
-        self.open
-            .values()
-            .any(|index| self.symbols[*index].contains(address))
+        self.range_index().open_contains(address)
     }
 
     /// Clips an inclusive `[start, end]` range so that it does not extend
-    /// into any recorded generation that starts after `start`, nor past the
-    /// end of a generation containing `start`.
+    /// into any recorded generation or masked uncertain range that starts
+    /// after `start`, nor past the end of one containing `start`.
     pub fn clip_end(
         &self,
         start: u64,
         end: u64) -> u64 {
-        let mut end = end;
-
-        for symbol in &self.symbols {
-            if symbol.start > start {
-                if symbol.start <= end {
-                    end = symbol.start - 1;
-                }
-            } else if symbol.contains(start) {
-                end = end.min(symbol.end());
-            }
-        }
-
-        end
+        self.range_index().clip_end(start, end)
     }
 }
 
@@ -1124,19 +1111,35 @@ mod tests {
     }
 
     #[test]
-    fn range_index_matches_linear_queries_with_overlaps() {
+    fn range_queries_handle_overlaps_and_uncertain_ranges() {
         let bpf = KernelDynamicSymbolKind::Bpf;
         let mut symbols = KernelDynamicSymbols::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
         symbols.register(3 * SEC, X + 128, 64, bpf, 2);
         symbols.register(4 * SEC, X + 512, 16, bpf, 3);
-        let index = symbols.range_index();
+        symbols.mask_uncertain_range(X + 540, 8);
+        let open: Vec<usize> = symbols.open.values().copied().collect();
+        let ranges: Vec<(u64, u64, bool)> = symbols.symbols().iter().enumerate()
+            .map(|(i, symbol)| (symbol.start(), symbol.end(), open.contains(&i)))
+            .chain([(X + 540, X + 547, false)])
+            .collect();
+        assert_eq!(2, open.len());
         for offset in 0..600 {
             let address = X - 1 + offset;
-            assert_eq!(symbols.any_contains(address), index.any_contains(address));
-            assert_eq!(symbols.open_contains(address), index.open_contains(address));
-            assert_eq!(symbols.clip_end(address, X + 600), index.clip_end(address, X + 600));
+            let mut end = X + 600;
+            for &(start, range_end, _) in &ranges {
+                if start > address {
+                    if start <= end { end = start - 1; }
+                } else if address <= range_end {
+                    end = end.min(range_end);
+                }
+            }
+            assert_eq!(ranges.iter().any(|r| r.0 <= address && address <= r.1),
+                symbols.any_contains(address));
+            assert_eq!(ranges.iter().any(|r| r.2 && r.0 <= address && address <= r.1),
+                symbols.open_contains(address));
+            assert_eq!(end, symbols.clip_end(address, X + 600));
         }
     }
 

@@ -14,8 +14,6 @@ use std::io::{BufRead, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
 
 use crate::{ReadOnly, Writable};
@@ -1710,12 +1708,6 @@ impl ExportMachineOSHooks for ExportMachine {
             start: u64,
             end: u64,
             name_id: usize,
-            /*
-             * Whether the symbol lies in an address range used by tracked
-             * kernel dynamic code. Such symbols describe what was loaded at
-             * finalization, so they are only valid after that code unloaded.
-             */
-            in_dynamic_range: bool,
         }
 
         let mut frames = Vec::new();
@@ -1782,7 +1774,6 @@ impl ExportMachineOSHooks for ExportMachine {
             let start = kernel_symbols.start();
             let mut end = kernel_symbols.end();
             let name = kernel_symbols.name();
-            let mut in_dynamic_range = false;
 
             if self.os.bpf_lifecycle_unavailable &&
                 name.starts_with("[bpf]") {
@@ -1803,10 +1794,11 @@ impl ExportMachineOSHooks for ExportMachine {
 
             if !dynamic.is_empty() || dynamic.has_uncertain_ranges() {
                 /*
-                 * Code still loaded that we saw register is described by
-                 * its generation, which has an exact extent and lifetime.
+                 * Code in an address range used by tracked kernel dynamic
+                 * code is described by its generations. Final symbols there
+                 * only describe what was loaded at finalization.
                  */
-                if dynamic_ranges.open_contains(start) {
+                if dynamic_ranges.any_contains(start) {
                     continue;
                 }
 
@@ -1815,7 +1807,6 @@ impl ExportMachineOSHooks for ExportMachine {
                  * was loaded or unloaded during tracking.
                  */
                 end = dynamic_ranges.clip_end(start, end);
-                in_dynamic_range = dynamic_ranges.any_contains(start);
             }
 
             let has_match = all_addrs[first] <= end;
@@ -1826,7 +1817,6 @@ impl ExportMachineOSHooks for ExportMachine {
                     start,
                     end,
                     name_id,
-                    in_dynamic_range,
                 });
             }
         }
@@ -1904,8 +1894,7 @@ impl ExportMachineOSHooks for ExportMachine {
                 };
 
                 let sym = &matched_symbols[idx];
-                if *addr >= sym.start && *addr <= sym.end && !seen[idx] &&
-                   !sym.in_dynamic_range {
+                if *addr >= sym.start && *addr <= sym.end && !seen[idx] {
                     seen[idx] = true;
                     added += 1;
 
@@ -1926,7 +1915,7 @@ impl ExportMachineOSHooks for ExportMachine {
 
             proc.add_kernel_mapping(kernel);
 
-            if generations.is_empty() {
+            if generations.is_empty() || !addrs.iter().any(|addr| dynamic_addrs.contains(addr)) {
                 continue;
             }
 
@@ -2249,10 +2238,10 @@ struct PinnedBpfProgram {
 }
 
 #[cfg(target_os = "linux")]
-struct BpfSnapshotCancellation(Arc<AtomicBool>);
+struct BpfSnapshotCancellation<'a>(&'a AtomicBool);
 
 #[cfg(target_os = "linux")]
-impl Drop for BpfSnapshotCancellation {
+impl Drop for BpfSnapshotCancellation<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -2384,16 +2373,16 @@ fn loaded_bpf_functions(cancelled: &AtomicBool) -> Option<Vec<LoadedBpfFunction>
             None
         },
     };
-    loaded_bpf_functions_with(cancelled, |cmd, attr, size| unsafe {
+    Some(loaded_bpf_functions_with(cancelled, |cmd, attr, size| unsafe {
         libc::syscall(libc::SYS_bpf, cmd, attr, size as libc::c_uint)
-    }, kallsyms)
+    }, kallsyms))
 }
 
 #[cfg(target_os = "linux")]
 fn loaded_bpf_functions_with(
     cancelled: &AtomicBool,
     mut syscall: impl FnMut(libc::c_long, *mut libc::c_void, usize) -> libc::c_long,
-    mut kallsyms: Option<BufReader<File>>) -> Option<Vec<LoadedBpfFunction>> {
+    mut kallsyms: Option<BufReader<File>>) -> Vec<LoadedBpfFunction> {
     const BPF_PROG_GET_NEXT_ID: libc::c_long = 11;
     const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
     const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
@@ -2481,7 +2470,7 @@ fn loaded_bpf_functions_with(
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
-            return Some(functions);
+            return functions;
         }
         let mut next = NextIdAttr { start_id: id, ..Default::default() };
 
@@ -2499,7 +2488,7 @@ fn loaded_bpf_functions_with(
         }
 
         if cancelled.load(Ordering::Relaxed) {
-            return Some(functions);
+            return functions;
         }
         id = next.next_id;
 
@@ -2509,7 +2498,7 @@ fn loaded_bpf_functions_with(
             matches!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) &&
             !batch.is_empty() {
             if finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled).is_none() {
-                return Some(functions);
+                return functions;
             }
             fd = bpf(&mut syscall, BPF_PROG_GET_FD_BY_ID, &mut by_id);
         }
@@ -2537,13 +2526,13 @@ fn loaded_bpf_functions_with(
 
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
         if cancelled.load(Ordering::Relaxed) {
-            return Some(functions);
+            return functions;
         }
         let mut info = [0u8; INFO_LEN];
 
         if get_info(&mut syscall, fd.as_raw_fd(), &mut info) {
             if cancelled.load(Ordering::Relaxed) {
-                return Some(functions);
+                return functions;
             }
             let count = u32_at(&info, INFO_NR_JITED_KSYMS)
                 .min(u32_at(&info, INFO_NR_JITED_FUNC_LENS)) as usize;
@@ -2579,7 +2568,7 @@ fn loaded_bpf_functions_with(
                     let mut program_functions = Vec::new();
                     for (index, (start, len)) in ksyms.iter().zip(lens.iter()).enumerate() {
                         if cancelled.load(Ordering::Relaxed) {
-                            return Some(functions);
+                            return functions;
                         }
                         if *start == 0 || *len == 0 {
                             continue;
@@ -2607,7 +2596,7 @@ fn loaded_bpf_functions_with(
                         batch.push(PinnedBpfProgram { _fd: fd, functions: program_functions });
                         if batch.len() == BATCH_SIZE &&
                             finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled).is_none() {
-                            return Some(functions);
+                            return functions;
                         }
                     }
                 } else {
@@ -2622,7 +2611,7 @@ fn loaded_bpf_functions_with(
     }
 
     let _ = finish_batch(&mut batch, &mut kallsyms, &mut functions, cancelled);
-    Some(functions)
+    functions
 }
 
 /*
@@ -2712,30 +2701,32 @@ impl UniversalExporterOSHooks for UniversalExporter {
             exporter.borrow_mut().mark_start();
             session.enable()?;
 
+            let cancelled = AtomicBool::new(false);
             std::thread::scope(|scope| -> anyhow::Result<()> {
-                let cancellation = BpfSnapshotCancellation(Arc::new(AtomicBool::new(false)));
+                let cancellation = BpfSnapshotCancellation(&cancelled);
                 let coverage_start = session.ksymbol_coverage_start();
                 let system_wide_ksymbols = bpf_symbols &&
                     session.has_system_wide_ksymbols() && coverage_start.is_some();
+                let lifecycle_missing = bpf_symbols && !system_wide_ksymbols &&
+                    ksymbol_records_supported();
                 {
                     let mut machine = exporter.borrow_mut();
-                    machine.os.bpf_lifecycle_unavailable = !bpf_symbols ||
-                        (ksymbol_records_supported() && !system_wide_ksymbols);
+                    machine.os.bpf_lifecycle_unavailable = !bpf_symbols || lifecycle_missing;
                     machine.os.bpf_lifecycle_start = coverage_start.unwrap_or(0);
                 }
                 /* Capture environment while perf rings are being consumed. */
                 let capture_environment = session.capture_environment_job();
-                if bpf_symbols && !system_wide_ksymbols && ksymbol_records_supported() {
+                if lifecycle_missing {
                     warn!("Skipping BPF snapshot because system-wide kernel symbol \
                         lifecycle collection was unavailable");
                 }
-                let cancelled = Arc::clone(&cancellation.0);
-                let snapshot = scope.spawn(move || -> anyhow::Result<Option<Vec<LoadedBpfFunction>>> {
+                let cancelled = &cancelled;
+                let snapshot = scope.spawn(move || -> Option<Vec<LoadedBpfFunction>> {
                     capture_environment();
                     if system_wide_ksymbols {
-                        Ok(loaded_bpf_functions(&cancelled))
+                        loaded_bpf_functions(cancelled)
                     } else {
-                        Ok(None)
+                        None
                     }
                 });
                 let mut result = session.parse_until(until);
@@ -2759,7 +2750,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
                 });
                 result?;
                 disable_result?;
-                let functions = snapshot_result??;
+                let functions = snapshot_result?;
                 if system_wide_ksymbols {
                     if let Some(functions) = functions {
                         if !snapshot_completed {
@@ -2800,6 +2791,7 @@ mod tests {
     use std::io::{Error, ErrorKind};
     use std::path::Path;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::os::linux::fs::MetadataExt;
 
     use crate::tracefs::TraceFS;
@@ -3257,7 +3249,7 @@ mod tests {
             }
             0
         }, None);
-        assert_eq!(32, result.unwrap().len());
+        assert_eq!(32, result.len());
         assert_eq!(34, next_count);
         assert_eq!(66, info_count);
         assert_eq!(0, observers[32].read(&mut [0]).unwrap());
@@ -3322,9 +3314,9 @@ mod tests {
 
     #[test]
     fn snapshot_cancellation_guard_signals_on_error() {
-        fn run(flag: &Arc<AtomicBool>, done: std::sync::mpsc::Sender<bool>) -> Result<(), ()> {
+        fn run(flag: &AtomicBool, done: std::sync::mpsc::Sender<bool>) -> Result<(), ()> {
             std::thread::scope(|scope| {
-                let _guard = BpfSnapshotCancellation(Arc::clone(flag));
+                let _guard = BpfSnapshotCancellation(flag);
                 let (started, ready) = std::sync::mpsc::channel();
                 scope.spawn(move || {
                     started.send(()).unwrap();
@@ -3339,7 +3331,7 @@ mod tests {
             })
         }
 
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = AtomicBool::new(false);
         let (done, completed) = std::sync::mpsc::channel();
         assert!(run(&flag, done).is_err());
         assert!(completed.recv().unwrap());

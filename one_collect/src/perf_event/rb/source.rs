@@ -741,7 +741,7 @@ impl RingBufDataSource {
             },
         }
 
-        let before: HashSet<u64> = ring_bufs.keys().copied().collect();
+        /* Rollback and reclamation leave the original ring IDs in place. */
         match add(ring_bufs) {
             Ok(value) => Ok((before, value)),
             Err(err) => {

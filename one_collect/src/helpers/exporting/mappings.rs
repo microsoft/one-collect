@@ -440,23 +440,24 @@ impl ExportMappingLookup {
         mut full_unload: impl FnMut(&ExportMapping) -> Option<u64>,
         mut include: impl FnMut(&ExportMapping) -> bool) -> Option<usize> {
         let lookup = self.timed_lookup.get_or_init(|| {
-            let mut unloaded = 0;
+            /* Avoid allocating intervals unless a timed tree will be used */
+            let unloaded = self.mappings.iter()
+                .filter(|mapping| full_unload(mapping).is_some())
+                .take(self.min_lookup)
+                .count();
+            if unloaded < self.min_lookup {
+                return None;
+            }
             let intervals = self.mappings.iter().enumerate().map(|(index, mapping)| {
-                let unload = full_unload(mapping);
-                unloaded += usize::from(unload.is_some());
                 TimedAddressInterval {
                     start: mapping.start(),
                     end: mapping.end(),
                     load: mapping.time(),
-                    unload,
+                    unload: full_unload(mapping),
                     index,
                 }
             }).collect();
-            if unloaded >= self.min_lookup {
-                Some(TimedAddressLookup::new(intervals))
-            } else {
-                None
-            }
+            Some(TimedAddressLookup::new(intervals))
         });
         let Some(lookup) = lookup else {
             return self.find_index_where(address, Some(time), include);
