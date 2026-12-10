@@ -704,7 +704,7 @@ pub(crate) fn default_export_settings() -> ExportSettings {
 pub(crate) struct OSExportSettings {
     process_fs: bool,
     /* Requests KSYMBOL records from the session builder. */
-    pub(crate) dynamic_kernel_symbols: bool,
+    dynamic_kernel_symbols: bool,
 }
 
 impl OSExportSettings {
@@ -713,6 +713,15 @@ impl OSExportSettings {
             process_fs: true,
             dynamic_kernel_symbols: false,
         }
+    }
+}
+
+impl ExportSettings {
+    /* Requests KSYMBOL records needed to track dynamic kernel symbols. */
+    pub(crate) fn with_dynamic_kernel_symbols(self) -> Self {
+        let mut clone = self;
+        clone.os.dynamic_kernel_symbols = true;
+        clone
     }
 }
 
@@ -2094,9 +2103,8 @@ impl UniversalExporterOSHooks for UniversalExporter {
         mut self,
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
-        let mut settings = self.settings()?;
         // Universal exports always track dynamic kernel symbol load history.
-        settings.os.dynamic_kernel_symbols = true;
+        let settings = self.settings()?.with_dynamic_kernel_symbols();
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
 
@@ -3333,11 +3341,7 @@ mod tests {
         assert!(kernel.ksymbol_only().is_none());
 
         let mut opted_in = RingBufSessionBuilder::new()
-            .with_exporter_events(&{
-                let mut settings = ExportSettings::default();
-                settings.os.dynamic_kernel_symbols = true;
-                settings
-            });
+            .with_exporter_events(&ExportSettings::default().with_dynamic_kernel_symbols());
         let kernel = opted_in.take_kernel_events().unwrap();
         assert_eq!(ksymbol_records_supported(), kernel.ksymbol_only().is_some());
     }
