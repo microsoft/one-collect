@@ -210,7 +210,7 @@ impl LoadHistory {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn has_uncertain_ranges(&self) -> bool {
         !self.uncertain_ranges.is_empty()
     }

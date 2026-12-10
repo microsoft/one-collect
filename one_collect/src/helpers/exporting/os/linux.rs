@@ -1621,8 +1621,6 @@ impl ExportMachineOSHooks for ExportMachine {
         let mut all_addrs: Vec<u64> = all_addrs_set.into_iter().collect();
         all_addrs.sort();
 
-        let dynamic_ranges = dynamic.range_index();
-
         // Phase 2: Read kernel symbols once, keeping only those that match
         // a collected IP. This avoids re-reading /proc/kallsyms per-process.
         kernel_symbols.reset();
@@ -1650,22 +1648,20 @@ impl ExportMachineOSHooks for ExportMachine {
                 continue;
             }
 
-            if !dynamic.is_empty() || dynamic.has_uncertain_ranges() {
-                /*
-                 * Code in an address range used by tracked dynamic kernel
-                 * code is described by its generations. Final symbols there
-                 * only describe what was loaded at finalization.
-                 */
-                if dynamic_ranges.any_contains(start) {
-                    continue;
-                }
-
-                /*
-                 * Never let an inferred kallsyms extent run into code that
-                 * was loaded or unloaded during tracking.
-                 */
-                end = dynamic_ranges.clip_end(start, end);
+            /*
+             * Code in an address range used by tracked dynamic kernel code
+             * is described by its generations. Final symbols there only
+             * describe what was loaded at finalization.
+             */
+            if dynamic.any_contains(start) {
+                continue;
             }
+
+            /*
+             * Never let an inferred kallsyms extent run into code that was
+             * loaded or unloaded during tracking.
+             */
+            end = dynamic.clip_end(start, end);
 
             let has_match = all_addrs[first] <= end;
 
@@ -1699,7 +1695,7 @@ impl ExportMachineOSHooks for ExportMachine {
 
         /* Sampled addresses inside any generation, which need time scoping */
         let dynamic_addrs: HashSet<u64> = all_addrs.iter().copied()
-            .filter(|addr| dynamic_ranges.any_contains(*addr))
+            .filter(|addr| dynamic.any_contains(*addr))
             .collect();
         let sample_index = DynamicKernelSampleIndex::build(&all_addrs, &generations);
 
