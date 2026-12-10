@@ -117,7 +117,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                     (machine, reader)
                 },
                 |(mut machine, mut reader)| {
-                    machine.add_kernel_mappings_with(&mut reader);
+                    machine.add_kernel_mappings_with(&mut reader, None);
                 },
             )
         },

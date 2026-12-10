@@ -420,6 +420,7 @@ fn loaded_bpf_functions_with<R: BufRead + Seek>(
  */
 pub(super) fn snapshot_bpf_programs(
     machine: &mut ExportMachine,
+    symbols: &mut DynamicKernelSymbols,
     functions: Vec<LoadedBpfFunction>,
     stop_time: u64,
     system_wide_ksymbols: bool) {
@@ -431,14 +432,19 @@ pub(super) fn snapshot_bpf_programs(
     debug!("Snapshot of loaded BPF programs: functions={}", functions.len());
 
     for function in functions.into_iter().filter(|function| function.time <= stop_time) {
-        machine.add_dynamic_kernel_snapshot_with_name_certainty(
+        let name_id = machine.intern(&qualified_name(BPF_MODULE, &function.name));
+        let name = if function.name_is_exact {
+            SnapshotName::Exact
+        } else {
+            SnapshotName::Synthesized { tag_known: function.tag_is_known }
+        };
+        symbols.add_loaded_symbol(
             function.time,
             function.start,
             function.len,
             DynamicKernelSymbolKind::Bpf,
-            &qualified_name(BPF_MODULE, &function.name),
-            function.name_is_exact,
-            function.tag_is_known);
+            name_id,
+            name);
     }
 }
 

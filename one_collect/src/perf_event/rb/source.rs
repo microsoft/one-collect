@@ -536,7 +536,7 @@ pub struct RingBufDataSource {
     ksymbol_buf_ids: HashSet<u64>,
     environment_fds: Vec<File>,
     system_wide_ksymbols: bool,
-    ksymbol_coverage_start: Option<u64>,
+    ksymbol_capture_start_time: Option<u64>,
     pages: usize,
     enabled: bool,
     recording_started: bool,
@@ -577,7 +577,7 @@ impl RingBufDataSource {
             ksymbol_buf_ids: HashSet::new(),
             environment_fds: Vec::new(),
             system_wide_ksymbols: false,
-            ksymbol_coverage_start: None,
+            ksymbol_capture_start_time: None,
             pages,
             target_pids,
             target_cpus,
@@ -1076,14 +1076,14 @@ impl RingBufDataSource {
 
         // An unsuccessful enable may already have enabled some descriptors.
         self.recording_started = true;
-        self.ksymbol_coverage_start = None;
+        self.ksymbol_capture_start_time = None;
         self.control_ring_bufs_matching(true, &mut |rb| rb.enable())?;
         if self.has_system_wide_ksymbols() {
             let timestamp = perf_timestamp(&RingBufBuilder::common_attributes());
             if timestamp != 0 {
-                self.ksymbol_coverage_start = Some(timestamp);
+                self.ksymbol_capture_start_time = Some(timestamp);
             } else {
-                warn!("Unable to determine complete kernel symbol coverage start");
+                warn!("Unable to determine the kernel symbol capture start time");
             }
         }
         self.control_ring_bufs_matching(false, &mut |rb| rb.enable())?;
@@ -1335,8 +1335,8 @@ impl PerfDataSource for RingBufDataSource {
              !self.ksymbol_buf_ids.is_empty())
     }
 
-    fn ksymbol_coverage_start(&self) -> Option<u64> {
-        self.ksymbol_coverage_start
+    fn ksymbol_capture_start_time(&self) -> Option<u64> {
+        self.ksymbol_capture_start_time
     }
 
     fn create_bpf_files(

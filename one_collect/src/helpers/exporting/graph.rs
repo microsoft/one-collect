@@ -339,7 +339,7 @@ impl ExportGraph {
         }
         
         let mut callstack_id_to_node: HashMap<usize, usize> = HashMap::new();
-        let dynamic_ranges = exporter.dynamic_kernel_symbols().range_index();
+        let dynamic_ranges = exporter.dynamic_kernel_ranges();
         let timed_mapping_ranges = OnceCell::new();
 
         let default_converter = DefaultExportGraphMetricValueConverter::default();

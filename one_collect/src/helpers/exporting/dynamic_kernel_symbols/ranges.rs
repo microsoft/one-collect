@@ -3,6 +3,7 @@
 
 //! Merged address ranges covered by dynamic kernel symbol generations.
 
+#[derive(Clone, Default)]
 pub(crate) struct DynamicKernelRangeIndex {
     /* Each tuple is (start, end, maximum end through this entry). */
     ranges: Vec<(u64, u64, u64)>,

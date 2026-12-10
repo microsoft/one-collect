@@ -1,19 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Dynamic kernel symbol records waiting to be replayed in timestamp order.
+//! Load and unload events of dynamic kernel symbols.
 //!
 //! Perf delivers records from each CPU's ring separately, so an earlier
-//! record can arrive after a later one has been seen. Records are queued
-//! here and replayed into [`DynamicKernelSymbols`] in timestamp order when
-//! kernel mappings are added.
+//! event can arrive after a later one has been seen. All events are kept
+//! here and replayed into [`SymbolLifetimes`] in timestamp order when
+//! dynamic kernel symbols are reconciled.
 
 use std::collections::{HashMap, HashSet};
 
-use super::{DynamicKernelSymbolKind, DynamicKernelSymbols};
+use super::DynamicKernelSymbolKind;
+use super::lifetimes::SymbolLifetimes;
 
 #[derive(Clone, Copy)]
-pub(crate) struct PendingDynamicKernelSymbol {
+pub(crate) struct LoadUnloadEvent {
     pub(crate) time: u64,
     pub(crate) address: u64,
     pub(crate) len: u64,
@@ -25,25 +26,25 @@ pub(crate) struct PendingDynamicKernelSymbol {
 }
 
 #[derive(Default)]
-pub(crate) struct DynamicKernelSymbolQueue {
-    events: Vec<PendingDynamicKernelSymbol>,
+pub(crate) struct LoadUnloadEvents {
+    events: Vec<LoadUnloadEvent>,
     needs_replay: bool,
 }
 
-impl DynamicKernelSymbolQueue {
-    pub(crate) fn push(&mut self, event: PendingDynamicKernelSymbol) {
+impl LoadUnloadEvents {
+    pub(crate) fn push(&mut self, event: LoadUnloadEvent) {
         self.events.push(event);
         self.needs_replay = true;
     }
 
-    /// Forces the next replay, e.g. after a snapshot was added.
+    /// Forces the next replay, e.g. after a loaded symbol was added.
     pub(crate) fn mark_needs_replay(&mut self) {
         self.needs_replay = true;
     }
 
-    /// Replays all records in timestamp order into `symbols`, if any
+    /// Replays all events in timestamp order into `symbols`, if any
     /// changed since the last replay.
-    pub(crate) fn replay_into(&mut self, symbols: &mut DynamicKernelSymbols) {
+    pub(crate) fn replay_into(&mut self, symbols: &mut SymbolLifetimes) {
         if !self.needs_replay {
             return;
         }
@@ -51,10 +52,10 @@ impl DynamicKernelSymbolQueue {
         symbols.reset_for_replay();
         let mut pending = self.events.clone();
         pending.sort_by_key(|event| event.time);
-        let valid = |event: &PendingDynamicKernelSymbol| {
+        let valid = |event: &LoadUnloadEvent| {
             event.len != 0 && event.address.checked_add(event.len).is_some()
         };
-        let key = |event: &PendingDynamicKernelSymbol| {
+        let key = |event: &LoadUnloadEvent| {
             (event.address, event.len, event.kind, event.name_id)
         };
 
@@ -97,7 +98,7 @@ impl DynamicKernelSymbolQueue {
                             if fits && previous.iter().all(|&i| pending[i].perf_extent_normalized &&
                                 !pending[i].unregister && pending[i].kind == event.kind &&
                                 pending[i].name_id == event.name_id) {
-                                let overlaps = |other: &PendingDynamicKernelSymbol| {
+                                let overlaps = |other: &LoadUnloadEvent| {
                                     valid(other) && other.address < event.address + event.len &&
                                         event.address < other.address + other.len
                                 };
@@ -254,7 +255,7 @@ impl DynamicKernelSymbolQueue {
                 .filter(|event| !event.unregister && !ordered.contains(&key(event))).map(key).collect();
             let mut closed_prior = HashMap::new();
             let mut early = Vec::new();
-            let mut late = HashMap::<_, Vec<PendingDynamicKernelSymbol>>::new();
+            let mut late = HashMap::<_, Vec<LoadUnloadEvent>>::new();
             for (position, event) in group.iter().enumerate() {
                 if !event.unregister || ordered.contains(&key(event)) {
                     continue;
@@ -324,7 +325,7 @@ impl DynamicKernelSymbolQueue {
     }
 }
 
-fn apply(symbols: &mut DynamicKernelSymbols, event: PendingDynamicKernelSymbol) {
+fn apply(symbols: &mut SymbolLifetimes, event: LoadUnloadEvent) {
     if event.unregister {
         symbols.unregister(
             event.time, event.address, event.len, event.kind, event.name_id);

@@ -223,7 +223,7 @@ pub trait PerfDataSource {
     fn has_system_wide_ksymbols(&self) -> bool { false }
 
     #[doc(hidden)]
-    fn ksymbol_coverage_start(&self) -> Option<u64> { None }
+    fn ksymbol_capture_start_time(&self) -> Option<u64> { None }
 
     fn add_event(
         &mut self,
@@ -703,8 +703,8 @@ impl PerfSession {
         self.source.has_system_wide_ksymbols()
     }
 
-    pub(crate) fn ksymbol_coverage_start(&self) -> Option<u64> {
-        self.source.ksymbol_coverage_start()
+    pub(crate) fn ksymbol_capture_start_time(&self) -> Option<u64> {
+        self.source.ksymbol_capture_start_time()
     }
 
     fn open_bpf_map_with_retry(
