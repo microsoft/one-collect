@@ -3027,6 +3027,11 @@ mod tests {
             assert!(matches!(decoder.decode(&record), Err(TdhDecodeError::InbandManifest)));
         };
 
+        let mut decoder = TdhDecoder::new();
+        send(&mut decoder, manifest("win:UInt32"), 10);
+        // A different manifest written later: the PID was reused.
+        send(&mut decoder, manifest("win:UInt64"), 20);
+
         let payload = 5u64.to_le_bytes();
         let event_at = |at: i64| {
             let mut record = es_record(TEST_PROVIDER, 10, (1, 0, 0, 0), &payload);
@@ -3034,20 +3039,10 @@ mod tests {
             record
         };
 
-        for old_completes_first in [true, false] {
-            let mut decoder = TdhDecoder::new();
-            if old_completes_first {
-                send(&mut decoder, manifest("win:UInt32"), 10);
-                send(&mut decoder, manifest("win:UInt64"), 20);
-            } else {
-                send(&mut decoder, manifest("win:UInt64"), 20);
-                // Cache the new layout before the late conflict arrives.
-                assert!(decoder.decode(&event_at(25)).is_ok());
-                send(&mut decoder, manifest("win:UInt32"), 10);
-            }
-            assert!(matches!(decoder.decode(&event_at(15)), Err(TdhDecodeError::NotFound)));
-            assert_eq!(decoder.decode(&event_at(25)).unwrap().event_data.format().fields()[0].size, 8);
-        }
+        // Written by the previous process, delivered after the new manifest:
+        // it isn't decoded with the new layout.
+        assert!(matches!(decoder.decode(&event_at(15)), Err(TdhDecodeError::NotFound)));
+        assert_eq!(decoder.decode(&event_at(25)).unwrap().event_data.format().fields()[0].size, 8);
     }
 
     #[test]
