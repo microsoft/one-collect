@@ -611,7 +611,9 @@ impl DotNetHelp for EtwSession {
                         break;
                     }
 
-                    std::thread::sleep(sec);
+                    if context.wait_for_consumer_failure(sec) {
+                        return;
+                    }
                 }
 
                 if rundown_count.load(Ordering::Relaxed) == 0 {
@@ -624,14 +626,18 @@ impl DotNetHelp for EtwSession {
                 for _ in 0..max_secs {
                     let before = rundown_count.load(Ordering::Relaxed);
 
-                    std::thread::sleep(sec);
+                    if context.wait_for_consumer_failure(sec) {
+                        return;
+                    }
                     context.flush_trace();
 
                     let after = rundown_count.load(Ordering::Relaxed);
 
                     if before == after {
                         /* Double check */
-                        std::thread::sleep(sec);
+                        if context.wait_for_consumer_failure(sec) {
+                            return;
+                        }
                         context.flush_trace();
 
                         let after = rundown_count.load(Ordering::Relaxed);

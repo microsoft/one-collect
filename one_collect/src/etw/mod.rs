@@ -3,7 +3,9 @@
 
 use std::hash::BuildHasherDefault;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self};
+use std::time::Duration;
 
 use twox_hash::XxHash64;
 
@@ -363,18 +365,57 @@ impl ProviderEvents {
     fn wide_events_mut(&mut self) -> &mut Vec<Event> { &mut self.wide_events }
 }
 
+#[derive(Default)]
+struct ConsumerFailure {
+    failed: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl ConsumerFailure {
+    fn is_set(&self) -> bool {
+        *self.failed.lock().unwrap()
+    }
+
+    fn signal(&self) {
+        *self.failed.lock().unwrap() = true;
+        self.wake.notify_one();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let failed = self.failed.lock().unwrap();
+        let (failed, _) = self.wake.wait_timeout_while(failed, timeout, |failed| !*failed).unwrap();
+        *failed
+    }
+}
+
 pub struct SessionCallbackContext {
     handle: u64,
     id: u64,
+    consumer_failed: Arc<ConsumerFailure>,
 }
 
 impl SessionCallbackContext {
     fn new(
         handle: u64,
-        id: u64) -> Self {
+        id: u64,
+        consumer_failed: Arc<ConsumerFailure>) -> Self {
         SessionCallbackContext {
             handle,
             id,
+            consumer_failed,
+        }
+    }
+
+    pub(crate) fn wait_for_consumer_failure(&self, timeout: Duration) -> bool {
+        self.consumer_failed.wait(timeout)
+    }
+
+    fn run_unless_cancelled(&self, callbacks: Option<Vec<SendClosure>>) {
+        for callback in callbacks.into_iter().flatten() {
+            if self.consumer_failed.is_set() {
+                break;
+            }
+            callback(self);
         }
     }
 
@@ -596,6 +637,8 @@ impl EtwSession {
         }
     }
 
+    /// Runs on the consumer thread once event processing ends. On consumer
+    /// failure this may run before controller-side stopping hooks finish.
     pub fn add_stopped_callback(
         &mut self,
         callback: impl Fn(&SessionCallbackContext) + 'static) {
@@ -1187,6 +1230,11 @@ impl EtwSession {
             move || { now.elapsed() >= duration })
     }
 
+    /// If the consumer fails, stop and join the controller before returning the
+    /// consumer error. Stopped hooks run before the join so they can unblock an
+    /// in-flight callback. Once the controller observes cancellation, it skips
+    /// remaining startup and rundown work but still runs stopping hooks.
+    /// Callbacks already dispatched must return.
     pub fn parse_until(
         mut self,
         name: &str,
@@ -1213,6 +1261,14 @@ impl EtwSession {
 
         session.start()?;
 
+        self.process_session(&session, until, |parse| session.process(parse))
+    }
+
+    fn process_session(
+        mut self,
+        session: &TraceSession,
+        until: impl Fn() -> bool + Send + 'static,
+        consume: impl FnOnce(Box<dyn FnMut(&EVENT_RECORD)>) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let handle = session.handle();
         let session_id = session.id();
 
@@ -1238,12 +1294,17 @@ impl EtwSession {
             }
         }
 
+        let consumer_failed = Arc::new(ConsumerFailure::default());
+        let cancelled = consumer_failed.clone();
         let thread = thread::spawn(move || -> anyhow::Result<SessionStats> {
-            let context = SessionCallbackContext::new(handle, session_id);
+            let context = SessionCallbackContext::new(handle, session_id, cancelled);
 
             /* Enable capture environments first */
             for enable in enabled.values() {
                 if enable.needs_capture_environment() {
+                    if context.consumer_failed.is_set() {
+                        break;
+                    }
                     if let Err(err) = enable.enable(handle, &target_pids) {
                         let _ = TraceSession::remote_stop(handle);
                         return Err(err);
@@ -1252,16 +1313,15 @@ impl EtwSession {
             }
 
             /* Run starting hooks */
-            if let Some(callbacks) = starting_callbacks {
-                for callback in callbacks {
-                    callback(&context);
-                }
-            }
+            context.run_unless_cancelled(starting_callbacks);
 
             /* Enable non-capture environments next */
             for enable in enabled.values() {
                 if !enable.needs_capture_environment() &&
                    !enable.needs_rundown() {
+                    if context.consumer_failed.is_set() {
+                        break;
+                    }
                     if let Err(err) = enable.enable(handle, &target_pids) {
                         let _ = TraceSession::remote_stop(handle);
                         return Err(err);
@@ -1270,16 +1330,12 @@ impl EtwSession {
             }
 
             /* Run started hooks */
-            if let Some(callbacks) = started_callbacks {
-                for callback in callbacks {
-                    callback(&context);
-                }
-            }
+            context.run_unless_cancelled(started_callbacks);
 
             /* Run until told to stop */
             let quantum = std::time::Duration::from_millis(15);
 
-            while !until() {
+            while !context.consumer_failed.is_set() && !until() {
                 std::thread::sleep(quantum);
             }
 
@@ -1288,6 +1344,11 @@ impl EtwSession {
                 for callback in callbacks {
                     callback(&context);
                 }
+            }
+
+            // Rundown callbacks may wait for events that can no longer be delivered.
+            if context.consumer_failed.is_set() {
+                return TraceSession::remote_stop(handle);
             }
 
             /* Enable rundown providers first */
@@ -1305,11 +1366,7 @@ impl EtwSession {
             }
 
             /* Run rundown hooks */
-            if let Some(callbacks) = rundown_callbacks {
-                for callback in callbacks {
-                    callback(&context);
-                }
-            }
+            context.run_unless_cancelled(rundown_callbacks);
 
             TraceSession::remote_stop(handle)
         });
@@ -1320,7 +1377,7 @@ impl EtwSession {
         let has_pid_filter = !pid_lookup.is_empty();
         let has_cpu_filter = target_cpus.is_some();
 
-        let result = session.process(Box::new(move |event| {
+        let result = consume(Box::new(move |event| {
             let cpu_index = event.processor_index();
 
             /* Find events by provider ID */
@@ -1397,17 +1454,24 @@ impl EtwSession {
             }
         }));
 
-        let context = SessionCallbackContext::new(0, session_id);
+        if result.is_err() {
+            consumer_failed.signal();
+        }
 
-        /* Run stopped hooks */
         if let Some(callbacks) = &self.stopped_callbacks {
+            let context = SessionCallbackContext::new(0, session_id, consumer_failed);
             for callback in callbacks {
                 callback(&context);
             }
         }
 
-        if result.is_err() {
-            return result;
+        if let Err(error) = result {
+            match thread.join() {
+                Ok(Ok(_)) => {},
+                Ok(Err(cleanup)) => tracing::warn!(%cleanup, "ETW controller also failed during consumer shutdown"),
+                Err(_) => tracing::warn!("ETW controller panicked during consumer shutdown"),
+            }
+            return Err(error);
         }
 
         /*
@@ -1431,9 +1495,138 @@ impl EtwSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn consumer_failure_joins_controller_with_false_stop_predicate() {
+        let (done, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut session = EtwSession::new();
+            let (hooks, calls) = mpsc::channel();
+            let stopping = hooks.clone();
+            session.add_stopping_callback(move |_| stopping.send("stopping").unwrap());
+            let rundown = hooks.clone();
+            session.add_rundown_callback(move |_| rundown.send("rundown").unwrap());
+            let stopped = hooks.clone();
+            session.add_stopped_callback(move |_| stopped.send("stopped").unwrap());
+            session.add_completed_callback(move |_| hooks.send("completed").unwrap());
+
+            // No live session: the native consumer fails without needing ETW permissions.
+            let name = format!("one_collect_missing_controller_test_{}", std::process::id());
+            let trace = TraceSession::new(name, 64, false);
+            let controller_state = Arc::new(());
+            let held = controller_state.clone();
+            let error = session.process_session(&trace, move || {
+                let _ = &held;
+                false
+            }, |parse| trace.process(parse)).unwrap_err();
+            let hooks = calls.try_iter().collect::<Vec<_>>();
+            done.send((error, Arc::strong_count(&controller_state), hooks)).unwrap();
+        });
+
+        let (error, owners, mut hooks) = result.recv_timeout(Duration::from_secs(5))
+            .expect("consumer failure must not wait for the stop predicate");
+        worker.join().unwrap();
+        assert_eq!(owners, 1, "the controller still owns the stop predicate");
+        hooks.sort_unstable();
+        assert_eq!(hooks, ["stopped", "stopping"]);
+        let message = error.to_string();
+        assert!(message.starts_with("OpenTraceW failed") || message.starts_with("ProcessTrace failed"),
+            "expected the consumer error, got {message}");
+    }
+
+    #[test]
+    fn consumer_failure_during_startup_skips_pending_hooks_but_runs_cleanup() {
+        for fail_in_started in [false, true] {
+            let timeout = Duration::from_secs(5);
+            let (entered, hook_entered) = mpsc::channel();
+            let (release, stopped) = mpsc::channel();
+            let (calls, observed) = mpsc::channel();
+            let mut session = EtwSession::new();
+            let in_flight = move |_: &SessionCallbackContext| {
+                entered.send(()).unwrap();
+                stopped.recv_timeout(timeout).expect("stopped hook must release startup");
+            };
+            if fail_in_started {
+                session.add_started_callback(in_flight);
+            } else {
+                session.add_starting_callback(in_flight);
+                let calls = calls.clone();
+                session.add_starting_callback(move |_| calls.send("starting").unwrap());
+            }
+            let started = calls.clone();
+            session.add_started_callback(move |_| started.send("started").unwrap());
+            session.add_stopped_callback(move |_| release.send(()).unwrap());
+            session.add_stopping_callback(move |_| calls.send("stopping").unwrap());
+
+            let trace = TraceSession::new("unused".into(), 64, false);
+            let error = session.process_session(&trace, || false, |_| {
+                hook_entered.recv_timeout(timeout).unwrap();
+                anyhow::bail!("consumer failed")
+            }).unwrap_err();
+
+            assert_eq!(error.to_string(), "consumer failed");
+            assert_eq!(observed.try_iter().collect::<Vec<_>>(), ["stopping"]);
+        }
+    }
+
+    #[test]
+    fn consumer_failure_stopped_hook_releases_in_flight_predicate() {
+        let timeout = Duration::from_secs(5);
+        let (entered, predicate_entered) = mpsc::channel();
+        let (release, stopped) = mpsc::channel();
+        let (finished, predicate_finished) = mpsc::channel();
+        let mut session = EtwSession::new();
+        session.add_stopped_callback(move |_| release.send(()).unwrap());
+
+        let trace = TraceSession::new("unused".into(), 64, false);
+        let error = session.process_session(&trace, move || {
+            entered.send(()).unwrap();
+            finished.send(stopped.recv_timeout(timeout).is_ok()).unwrap();
+            true
+        }, |_| {
+            predicate_entered.recv_timeout(timeout).unwrap();
+            anyhow::bail!("consumer failed")
+        }).unwrap_err();
+
+        assert_eq!(error.to_string(), "consumer failed");
+        assert_eq!(predicate_finished.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn consumer_failure_interrupts_dotnet_rundown_and_skips_remaining_hooks() {
+        use crate::helpers::dotnet::{DotNetHelp, DotNetHelper, DotNetHelperWindowsExt};
+
+        let timeout = Duration::from_secs(5);
+        let (entered, rundown_entered) = mpsc::channel();
+        let (finished, rundown_finished) = mpsc::channel();
+        let (next, next_hook) = mpsc::channel();
+        // Exercise the JIT rundown hook without enabling live CLR providers.
+        let mut dotnet = EtwSession::new().with_dotnet_help(&mut DotNetHelper::new().with_jit_symbols());
+        let jit_rundown = dotnet.rundown_callbacks.as_mut().unwrap().pop().unwrap();
+        let mut session = EtwSession::new();
+        session.add_rundown_callback(move |context| {
+            entered.send(()).unwrap();
+            jit_rundown(context);
+            finished.send(()).unwrap();
+        });
+        session.add_rundown_callback(move |_| next.send(()).unwrap());
+        session.add_stopped_callback(move |_| {
+            rundown_finished.recv_timeout(Duration::from_secs(3))
+                .expect("consumer failure must interrupt the five-second wait for the first JIT event");
+        });
+
+        let trace = TraceSession::new("unused".into(), 64, false);
+        let error = session.process_session(&trace, || true, |_| {
+            rundown_entered.recv_timeout(timeout).unwrap();
+            anyhow::bail!("consumer failed")
+        }).unwrap_err();
+
+        assert_eq!(error.to_string(), "consumer failed");
+        assert_eq!(next_hook.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
 
     #[test]
     fn ordinary_providers_do_not_request_system_or_debug_capabilities() {
