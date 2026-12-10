@@ -112,7 +112,9 @@ jobs:
   # ETW integration tests.  Runs each `tests/etw_*_integration.rs`
   # binary which starts a real ETW consumer session: `etw_tdh_integration`
   # emits real ETW TraceLogging events and decodes them through
-  # `TdhDecoder`, while `etw_stats_integration` asserts on the live
+  # `TdhDecoder` (including events from a real .NET EventSource process
+  # built from `test_assets/eventsource/EsFixture`), while
+  # `etw_stats_integration` asserts on the live
   # loss/health counters returned by `query_stats`. `etw_session_integration`
   # checks mixed system/user collection and classic kernel stacks. Tests are
   # `#[ignore]`'d because live sessions need ETW permissions. Ordinary
@@ -126,6 +128,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The EventSource fixture targets .NET 11.  Install its SDK rather than
+      # relying on the SDKs that ship with the runner image.
+      - name: Set up .NET 11
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+      - name: Build EventSource fixture
+        # `tdh_decodes_live_dotnet_eventsource` drives this real .NET
+        # EventSource process.
+        run: dotnet build one_collect/test_assets/eventsource/EsFixture -c Release -o "${{ runner.temp }}/EsFixture"
       - name: Run etw_tdh_integration
         # The manifest-decode test (`tdh_decodes_compiled_manifest_all_types`)
         # compiles a WES manifest at runtime, so mc.exe / rc.exe / link.exe
@@ -134,6 +146,8 @@ jobs:
         # wevtutil.exe is already on PATH and the runner is `runneradmin`.
         working-directory: one_collect
         shell: cmd
+        env:
+          ONE_COLLECT_ES_FIXTURE: ${{ runner.temp }}\EsFixture\EsFixture.exe
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSPATH=%%i"
           call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat"
