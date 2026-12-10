@@ -47,6 +47,9 @@ use self::symbols::PerfMapSymbolReader;
 mod bpf_snapshot;
 use bpf_snapshot::{loaded_bpf_functions, snapshot_bpf_programs, BpfSnapshotCancellation, LoadedBpfFunction};
 
+/* Mapping file name of the static kernel image */
+const VMLINUX_MODULE: &str = "vmlinux";
+
 /* OS Specific Session Type */
 pub type Session = PerfSession;
 
@@ -1698,7 +1701,7 @@ impl ExportMachineOSHooks for ExportMachine {
             .collect();
         let sample_index = DynamicKernelSampleIndex::build(&all_addrs, &generations);
 
-        let vmlinux_id = self.strings.to_id("vmlinux");
+        let vmlinux_id = self.strings.to_id(VMLINUX_MODULE);
         let bpf_id = self.strings.to_id(BPF_MODULE);
         let dynamic_kernel_id = self.strings.to_id(KERNEL_MODULE);
         let mut ip_times: Vec<(u64, u64)> = Vec::new();
