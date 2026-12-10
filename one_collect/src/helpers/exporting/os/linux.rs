@@ -1649,9 +1649,8 @@ impl ExportMachineOSHooks for ExportMachine {
             }
 
             /*
-             * Code in an address range used by tracked dynamic kernel code
-             * is described by its generations. Final symbols there only
-             * describe what was loaded at finalization.
+             * Addresses covered by dynamic kernel symbols are resolved from
+             * the dynamic symbols, not kallsyms.
              */
             if dynamic.any_contains(start) {
                 continue;
