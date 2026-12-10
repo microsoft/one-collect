@@ -2283,8 +2283,7 @@ mod tests {
 
         fn add_ksymbol_record(&mut self, time: u64, address: u64, len: u64,
             kind: DynamicKernelSymbolKind, unload: bool, name: &str) {
-            let name_id = self.machine.intern(name);
-            self.symbols.add_ksymbol_record(time, address, len, kind, unload, name, name_id);
+            self.symbols.add_ksymbol_record(time, address, len, kind, unload, name, &mut self.machine.strings);
         }
 
         fn add_loaded_symbol(&mut self, time: u64, address: u64, len: u64,

@@ -95,7 +95,7 @@ impl DynamicKernelSymbols {
     /// Records a `PERF_RECORD_KSYMBOL` event. The kernel reports the size of
     /// a whole BPF trampoline image rather than of the code in it, so a
     /// trampoline's extent is reduced to its first byte and the reported
-    /// range is masked as uncertain.
+    /// range is masked as uncertain. `name` is interned in `strings`.
     #[cfg(target_os = "linux")]
     pub(crate) fn add_ksymbol_record(
         &mut self,
@@ -105,10 +105,11 @@ impl DynamicKernelSymbols {
         kind: DynamicKernelSymbolKind,
         unload: bool,
         name: &str,
-        name_id: usize) {
+        strings: &mut InternedStrings) {
         if time < self.capture_start_time {
             return;
         }
+        let name_id = strings.to_id(name);
         let extent_normalized = names::bpf_function_name(name)
             .is_some_and(|function| function.starts_with(names::BPF_TRAMPOLINE_PREFIX)) && len != 0 &&
             address.checked_add(len).is_some();

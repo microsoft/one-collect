@@ -949,7 +949,6 @@ impl OSExportMachine {
             if time < symbols.capture_start_time() {
                 return Ok(());
             }
-            let name_id = event_machine.borrow_mut().intern(&name);
             symbols.add_ksymbol_record(
                 time,
                 addr,
@@ -957,7 +956,7 @@ impl OSExportMachine {
                 kind,
                 unregister,
                 &name,
-                name_id);
+                &mut event_machine.borrow_mut().strings);
 
             Ok(())
         });
@@ -2907,8 +2906,8 @@ mod tests {
         kind: DynamicKernelSymbolKind,
         unload: bool,
         name: &str) {
-        let name_id = machine.intern(name);
-        dynamic_symbols(machine).add_ksymbol_record(time, addr, len, kind, unload, name, name_id);
+        let symbols = machine.dynamic_kernel_symbols.get_or_insert_with(DynamicKernelSymbols::default);
+        symbols.add_ksymbol_record(time, addr, len, kind, unload, name, &mut machine.strings);
     }
 
     fn add_loaded(
