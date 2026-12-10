@@ -710,10 +710,7 @@ pub trait ExportSettingsLinuxExt {
 
     /// Resolves samples in BPF programs by tracking their load and unload
     /// lifetimes. This snapshots loaded BPF programs, observes BPF activity
-    /// system wide and emits mapping unload events, which older readers
-    /// ignore. When not enabled, BPF names are withheld rather than guessed
-    /// from the final kernel symbol table. `UniversalExporter` always enables
-    /// this; the setting applies to exporters built directly from a session.
+    /// system wide and emits mapping unload events.
     fn with_bpf_symbols(self) -> Self;
 }
 
@@ -843,7 +840,7 @@ pub(crate) struct OSExportMachine {
     dev_nodes: ExportDevNodeLookup,
     va_offsets: HashMap<ExportDevNode, u64>,
     path_buf: Writable<PathBuf>,
-    bpf_lifecycle_unavailable: bool,
+    bpf_symbols: bool,
     bpf_lifecycle_start: u64,
 }
 
@@ -854,7 +851,7 @@ impl OSExportMachine {
             dev_nodes: ExportDevNodeLookup::new(),
             va_offsets: HashMap::new(),
             path_buf: Writable::new(PathBuf::new()),
-            bpf_lifecycle_unavailable: false,
+            bpf_symbols: true,
             bpf_lifecycle_start: 0,
         }
     }
@@ -922,7 +919,7 @@ impl OSExportMachine {
         let soft_page_faults = machine.settings.soft_page_faults;
         let hard_page_faults = machine.settings.hard_page_faults;
         let events = machine.settings.events.take();
-        machine.os.bpf_lifecycle_unavailable = !machine.settings.os.bpf_symbols;
+        machine.os.bpf_symbols = machine.settings.os.bpf_symbols;
 
         let callstack_reader = match machine.settings.callstack_helper.take() {
             Some(callstack_helper) => { callstack_helper.to_reader() },
@@ -981,6 +978,8 @@ impl OSExportMachine {
         });
 
         let loss_machine = machine.clone();
+        // Log malformed KSYMBOL events as lost events so consumers know
+        // that lifecycle data is missing from this trace.
         session.malformed_ksymbol_event().add_callback(move |_| {
             loss_machine.borrow().add_lost_events(1);
             Ok(())
@@ -1323,6 +1322,8 @@ impl OSExportMachine {
             let (time, addr, len, kind, unregister, name) = match parsed() {
                 Ok(record) => record,
                 Err(error) => {
+                    // Report non-parseable KSYMBOL records as lost events so
+                    // readers know lifecycle data is missing from the trace.
                     event_machine.borrow().add_lost_events(1);
                     return Err(error);
                 },
@@ -1814,7 +1815,7 @@ impl ExportMachineOSHooks for ExportMachine {
             let mut end = kernel_symbols.end();
             let name = kernel_symbols.name();
 
-            if self.os.bpf_lifecycle_unavailable &&
+            if !self.os.bpf_symbols &&
                 name.starts_with("[bpf]") {
                 continue;
             }
@@ -2190,8 +2191,12 @@ impl ExportBuilderHelp for RingBufSessionBuilder {
             .with_comm_records()
             .with_task_records();
 
-        if settings.os.bpf_symbols && ksymbol_records_supported() {
-            kernel = kernel.with_ksymbol_records();
+        if settings.os.bpf_symbols {
+            if ksymbol_records_supported() {
+                kernel = kernel.with_ksymbol_records();
+            } else {
+                warn!("BPF symbols were requested, but KSYMBOL records are not supported");
+            }
         }
 
         if settings.cpu_profiling {
@@ -2762,7 +2767,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
                     ksymbol_records_supported();
                 {
                     let mut machine = exporter.borrow_mut();
-                    machine.os.bpf_lifecycle_unavailable = !bpf_symbols || lifecycle_missing;
+                    machine.os.bpf_symbols = bpf_symbols && !lifecycle_missing;
                     machine.os.bpf_lifecycle_start = coverage_start.unwrap_or(0);
                 }
                 /* Capture environment while perf rings are being consumed. */
@@ -3496,7 +3501,7 @@ mod tests {
     #[test]
     fn missing_system_wide_lifecycle_does_not_backdate_reused_bpf_address() {
         let mut machine = kernel_test_machine();
-        machine.os.bpf_lifecycle_unavailable = true;
+        machine.os.bpf_symbols = false;
         snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
             time: 3 * SEC, start: BPF_X, len: 64,
             name: "bpf_prog_replacement".to_string(),

@@ -294,7 +294,6 @@ Among overlapping live mappings, the most recently replayed load takes precedenc
 
 - **Lifecycle records lost.** Ring loss and malformed KSYMBOL records are counted as lost events, which NetTrace writes as sequence-number gaps so readers know the trace is incomplete. Symbols are still resolved from the records that were received, so frames near a lost load or unload may be unknown or attributed with approximate lifetimes.
 - **No lifecycle coverage.** If BPF symbols are enabled but KSYMBOL descriptors could not be opened, only `[bpf]` names are withheld. Kernels without KSYMBOL support fall back to final `/proc/kallsyms` names.
-- **CPU hotplug.** CPUs brought online after startup are not covered.
 
 #### Helpers System (`helpers` module)
 
