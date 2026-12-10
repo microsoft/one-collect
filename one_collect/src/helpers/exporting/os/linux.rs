@@ -703,13 +703,25 @@ pub(crate) fn default_export_settings() -> ExportSettings {
 
 pub(crate) struct OSExportSettings {
     process_fs: bool,
+    /* Requests KSYMBOL records from the session builder. */
+    dynamic_kernel_symbols: bool,
 }
 
 impl OSExportSettings {
     pub(crate) fn new() -> Self {
         Self {
             process_fs: true,
+            dynamic_kernel_symbols: false,
         }
+    }
+}
+
+impl ExportSettings {
+    /* Requests KSYMBOL records needed to track dynamic kernel symbols. */
+    pub(crate) fn with_dynamic_kernel_symbols(self) -> Self {
+        let mut clone = self;
+        clone.os.dynamic_kernel_symbols = true;
+        clone
     }
 }
 
@@ -2006,11 +2018,11 @@ impl ExportBuilderHelp for RingBufSessionBuilder {
             .with_comm_records()
             .with_task_records();
 
-        if settings.dynamic_kernel_symbols {
+        if settings.os.dynamic_kernel_symbols {
             if ksymbol_records_supported() {
                 kernel = kernel.with_ksymbol_records();
             } else {
-                warn!("KSYMBOL records are not supported; dynamic kernel symbol load history will not be tracked");
+                warn!("Dynamic kernel symbols were requested, but KSYMBOL records are not supported");
             }
         }
 
@@ -2091,7 +2103,8 @@ impl UniversalExporterOSHooks for UniversalExporter {
         mut self,
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
-        let settings = self.settings()?;
+        // Universal exports always track dynamic kernel symbol load history.
+        let settings = self.settings()?.with_dynamic_kernel_symbols();
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
 
@@ -3321,18 +3334,16 @@ mod tests {
     }
 
     #[test]
-    fn exporter_events_request_ksymbol_records_when_supported() {
-        let mut builder = RingBufSessionBuilder::new()
+    fn bpf_lifecycle_records_require_opt_in() {
+        let mut default = RingBufSessionBuilder::new()
             .with_exporter_events(&ExportSettings::default());
-        let kernel = builder.take_kernel_events().unwrap();
-        assert_eq!(ksymbol_records_supported(), kernel.ksymbol_only().is_some());
-
-        let mut settings = ExportSettings::default();
-        settings.dynamic_kernel_symbols = false;
-        let mut builder = RingBufSessionBuilder::new()
-            .with_exporter_events(&settings);
-        let kernel = builder.take_kernel_events().unwrap();
+        let kernel = default.take_kernel_events().unwrap();
         assert!(kernel.ksymbol_only().is_none());
+
+        let mut opted_in = RingBufSessionBuilder::new()
+            .with_exporter_events(&ExportSettings::default().with_dynamic_kernel_symbols());
+        let kernel = opted_in.take_kernel_events().unwrap();
+        assert_eq!(ksymbol_records_supported(), kernel.ksymbol_only().is_some());
     }
 
     #[test]

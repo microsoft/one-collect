@@ -1110,9 +1110,6 @@ pub struct ExportSettings {
     callstack_helper: Option<CallstackHelper>,
     #[allow(dead_code)]
     os: OSExportSettings,
-    /* Requests KSYMBOL records to track dynamic kernel symbol load history. */
-    #[cfg(target_os = "linux")]
-    dynamic_kernel_symbols: bool,
     events: Option<Vec<ExportEventCallback>>,
     sample_hooks: Option<Vec<Box<dyn Fn(&ExportSampleFilterContext) -> ExportFilterAction>>>,
     target_pids: Option<Vec<i32>>,
@@ -1143,8 +1140,6 @@ impl ExportSettings {
             callstack_helper: Some(callstack_helper.with_external_lookup()),
             unwinder,
             os: OSExportSettings::new(),
-            #[cfg(target_os = "linux")]
-            dynamic_kernel_symbols: true,
             events: None,
             sample_hooks: None,
             target_pids: None,
