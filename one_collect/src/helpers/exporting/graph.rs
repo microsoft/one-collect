@@ -1,14 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry::{Vacant, Occupied};
 
 use tracing::{debug, info, enabled, Level};
 
 use crate::intern::InternedStrings;
 use crate::helpers::exporting::{*};
 
+use super::dynamic_kernel_symbols::DynamicKernelRangeIndex;
 use super::process::MetricValue;
 
 #[derive(Default, Hash, Eq, PartialEq)]
@@ -302,6 +303,29 @@ impl ExportGraph {
         target
     }
 
+    fn mapping_transition_ranges(
+        process: &ExportProcess,
+        kind: u16) -> Vec<(u64, u64, u64)> {
+        if process.mapping_unloads().is_empty() {
+            return Vec::new();
+        }
+        let mut times = process.samples().iter()
+            .filter(|sample| sample.kind() == kind)
+            .map(|sample| sample.time());
+        let Some(first) = times.next() else { return Vec::new() };
+        let (min, max) = times.fold((first, first), |(min, max), time| {
+            (min.min(time), max.max(time))
+        });
+        let between_samples = |time| min < time && time <= max;
+        DynamicKernelRangeIndex::make_ranges(
+            process.mapping_unloads().iter()
+                .filter(|unload| between_samples(unload.time()))
+                .map(|unload| (unload.start(), unload.end()))
+                .chain(process.mappings().iter()
+                    .filter(|mapping| between_samples(mapping.time()))
+                    .map(|mapping| (mapping.start(), mapping.end()))))
+    }
+
     pub fn add_samples(
         &mut self,
         exporter: &ExportMachine,
@@ -315,6 +339,8 @@ impl ExportGraph {
         }
         
         let mut callstack_id_to_node: HashMap<usize, usize> = HashMap::new();
+        let dynamic_ranges = exporter.dynamic_kernel_ranges();
+        let timed_mapping_ranges = OnceCell::new();
 
         let default_converter = DefaultExportGraphMetricValueConverter::default();
         let converter = match value_converter {
@@ -332,22 +358,29 @@ impl ExportGraph {
             let time = sample.time();
 
             /* Import common frames, if not already */
-            let id = match callstack_id_to_node.entry(callstack_id) {
-                Occupied(entry) => {
-                    /* Already imported */
-                    let id = *entry.get();
-
+            let id = match callstack_id_to_node.get(&callstack_id) {
+                Some(&id) => {
                     /* Add value to node children */
                     self.charge(id, value);
 
                     id
                 },
-                Vacant(entry) => {
+                None => {
                     /* Need to import and merge */
                     let _ = exporter.callstacks().from_id(
                         callstack_id,
                         &mut self.frames);
 
+                    let time_scoped = self.frames.iter().any(|ip| {
+                        dynamic_ranges.any_contains(*ip) ||
+                            DynamicKernelRangeIndex::contains(
+                                timed_mapping_ranges.get_or_init(|| {
+                                    // Fallback mappings can extend beyond the unload that
+                                    // caused them, so their full ranges are time-sensitive.
+                                    Self::mapping_transition_ranges(process, kind)
+                                }),
+                                *ip)
+                    });
                     let mut id = 0;
 
                     /* Import and merge each frame */
@@ -372,8 +405,10 @@ impl ExportGraph {
                             value);
                     }
 
-                    /* Save final merged id */
-                    *entry.insert(id)
+                    if !time_scoped {
+                        callstack_id_to_node.insert(callstack_id, id);
+                    }
+                    id
                 }
             };
 
@@ -405,6 +440,102 @@ impl ExportGraph {
 mod tests {
     use super::*;
     use crate::helpers::exporting::formats::perf_view::PerfViewXmlFormat;
+    use crate::helpers::exporting::symbols::ExportTimeSymbol;
+
+    #[test]
+    fn caller_mapping_unload_invalidates_callstack_cache() {
+        let settings = ExportSettings::new(CallstackHelper::new());
+        #[cfg(target_os = "linux")]
+        let settings = settings.without_process_fs();
+        let mut machine = ExportMachine::new(settings);
+        let module = machine.strings.to_id("module");
+        let cpu = machine.sample_kind("cpu");
+        for time in [5, 15] {
+            machine.add_sample(time, MetricValue::Count(1), 1, 1, 0, cpu, &[10, 150]).unwrap();
+        }
+        let process = machine.processes_mut().next().unwrap();
+        process.add_mapping(ExportMapping::new(0, module, 100, 199, 0, false, 1, UnwindType::Prolog));
+        process.add_mapping_unload(ExportMappingUnload::new(10, 1, 100, 199));
+
+        let mut graph = ExportGraph::new();
+        graph.add_samples(&machine, machine.find_process(1).unwrap(), cpu, None);
+        let children = graph.nodes()[graph.root_node()].children();
+        assert_eq!(2, children.len());
+        let names: Vec<_> = children.iter().map(|id| {
+            let target = graph.nodes()[*id].target();
+            let resolvable = &graph.resolvables()[target.resolvable()];
+            graph.strings().from_id(resolvable.name()).unwrap()
+        }).collect();
+        assert!(names.contains(&"module"));
+        assert!(names.contains(&"Unknown"));
+    }
+
+    #[test]
+    fn caller_fallback_outside_unload_invalidates_callstack_cache() {
+        for times in [[5, 15], [15, 5]] {
+            let settings = ExportSettings::new(CallstackHelper::new());
+            #[cfg(target_os = "linux")]
+            let settings = settings.without_process_fs();
+            let mut machine = ExportMachine::new(settings);
+            let symbol = machine.strings.to_id("fallback");
+            let cpu = machine.sample_kind("cpu");
+            let page = ExportMachine::system_page_size();
+            let caller = page / 4;
+            for time in times {
+                machine.add_sample(time, MetricValue::Count(1), 1, 1, 0, cpu, &[3 * page, caller]).unwrap();
+            }
+            let process = machine.processes_mut().next().unwrap();
+            process.add_mapping(ExportMapping::new(
+                0, 0, page / 2, page - 1, 0, false, 1, UnwindType::Prolog));
+            process.add_mapping_unload(ExportMappingUnload::new(10, 1, page / 2, page - 1));
+            process.add_dynamic_symbol(ExportTimeSymbol::new(
+                15, ExportSymbol::new(symbol, caller, caller + 1)));
+            process.add_dynamic_symbol_mappings(&mut 2);
+
+            let mut graph = ExportGraph::new();
+            graph.add_samples(&machine, machine.find_process(1).unwrap(), cpu, None);
+            let children = graph.nodes()[graph.root_node()].children();
+            assert_eq!(2, children.len());
+            assert!(children.iter().any(|id| {
+                let target = graph.nodes()[*id].target();
+                graph.strings().from_id(target.method()).ok() == Some("fallback")
+            }));
+            assert!(children.iter().any(|id| {
+                let target = graph.nodes()[*id].target();
+                let resolvable = &graph.resolvables()[target.resolvable()];
+                graph.strings().from_id(resolvable.name()).ok() == Some("Unknown")
+            }));
+        }
+    }
+
+    #[test]
+    fn mapping_cache_guard_only_includes_transitions_between_samples() {
+        let settings = ExportSettings::new(CallstackHelper::new());
+        #[cfg(target_os = "linux")]
+        let settings = settings.without_process_fs();
+        let mut machine = ExportMachine::new(settings);
+        let cpu = machine.sample_kind("cpu");
+        let other = machine.sample_kind("other");
+        for (time, kind) in [(5, cpu), (15, cpu), (100, other)] {
+            machine.add_sample(time, MetricValue::Count(1), 1, 1, 0, kind, &[1]).unwrap();
+        }
+        let process = machine.processes_mut().next().unwrap();
+        for (time, address) in [(5, 100), (6, 200), (15, 300), (16, 400)] {
+            process.add_mapping(ExportMapping::new(
+                time, 0, address, address, 0, false, address as usize, UnwindType::Prolog));
+        }
+        for (time, address) in [(5, 500), (10, 600), (15, 700), (16, 800)] {
+            process.add_mapping_unload(ExportMappingUnload::new(
+                time, address as usize, address, address));
+        }
+        let ranges = ExportGraph::mapping_transition_ranges(process, cpu);
+        for address in [200, 300, 600, 700] {
+            assert!(DynamicKernelRangeIndex::contains(&ranges, address), "{address}");
+        }
+        for address in [100, 400, 500, 800] {
+            assert!(!DynamicKernelRangeIndex::contains(&ranges, address), "{address}");
+        }
+    }
 
     #[test]
     fn it_works() {

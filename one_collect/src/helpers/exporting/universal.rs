@@ -35,6 +35,9 @@ pub struct UniversalExporter {
     parsed_hooks: Vec<BoxedParsedCallback>,
     drop_hooks: Vec<BoxedDropCallback>,
     cpu_buf_bytes: usize,
+    /* Filled while recording; None when load history cannot be tracked. */
+    #[cfg(target_os = "linux")]
+    pub(crate) dynamic_kernel_symbols: Option<Writable<DynamicKernelSymbols>>,
 }
 
 pub trait UniversalExporterOSHooks {
@@ -61,6 +64,8 @@ impl UniversalExporter {
             parsed_hooks: Vec::new(),
             drop_hooks: Vec::new(),
             cpu_buf_bytes,
+            #[cfg(target_os = "linux")]
+            dynamic_kernel_symbols: None,
         }
     }
 

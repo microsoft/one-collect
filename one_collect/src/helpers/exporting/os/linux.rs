@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 use std::fs::File;
 use std::fmt::Write;
 use std::io::BufReader;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, info, trace, warn};
 
 use crate::{ReadOnly, Writable};
@@ -17,10 +23,16 @@ use crate::openat::{OpenAt, DupFd};
 use crate::procfs;
 use crate::perf_event::{AncillaryData, PerfSession};
 use crate::perf_event::{RingBufSessionBuilder, RingBufBuilder};
-use crate::perf_event::rb::{RingBufOptions, cgroup_sample_supported};
+use crate::perf_event::rb::{
+    RingBufOptions, cgroup_sample_supported, ksymbol_records_supported,
+};
 use crate::perf_event::abi::PERF_RECORD_MISC_SWITCH_OUT;
 use crate::helpers::callstack::{CallstackHelp, CallstackReader};
 use crate::helpers::exporting::*;
+use crate::helpers::exporting::dynamic_kernel_symbols::{
+    count_ambiguous_dynamic_kernel_addresses, DynamicKernelSampleIndex,
+    names::{bpf_function_name, qualified_name, BPF_MODULE, BPF_PROG_PREFIX, KERNEL_MODULE},
+};
 use crate::helpers::exporting::process::{ExportProcessOSHooks, MetricValue};
 use crate::helpers::exporting::universal::*;
 use crate::helpers::exporting::modulemetadata::{ModuleMetadata, ElfModuleMetadata};
@@ -31,6 +43,12 @@ use crate::ruwind::elf::*;
 use crate::ruwind::{ModuleAccessor, UnwindType};
 use symbols::{ElfSymbolReader, GoPclnTabSymbolReader, R2RLoadedLayoutSymbolTransformer, R2RMapSymbolReader};
 use self::symbols::PerfMapSymbolReader;
+
+mod bpf_snapshot;
+use bpf_snapshot::{loaded_bpf_functions, snapshot_bpf_programs, BpfSnapshotCancellation, LoadedBpfFunction};
+
+/* Mapping file name of the static kernel image */
+const VMLINUX_MODULE: &str = "vmlinux";
 
 /* OS Specific Session Type */
 pub type Session = PerfSession;
@@ -677,13 +695,25 @@ pub(crate) fn default_export_settings() -> ExportSettings {
 
 pub(crate) struct OSExportSettings {
     process_fs: bool,
+    /* Requests KSYMBOL records from the session builder. */
+    dynamic_kernel_symbols: bool,
 }
 
 impl OSExportSettings {
     pub(crate) fn new() -> Self {
         Self {
             process_fs: true,
+            dynamic_kernel_symbols: false,
         }
+    }
+}
+
+impl ExportSettings {
+    /* Requests KSYMBOL records needed to track dynamic kernel symbols. */
+    pub(crate) fn with_dynamic_kernel_symbols(self) -> Self {
+        let mut clone = self;
+        clone.os.dynamic_kernel_symbols = true;
+        clone
     }
 }
 
@@ -878,6 +908,65 @@ impl OSExportMachine {
         }
     }
 
+    /* Hooks dynamic kernel symbol (BPF JIT, trampoline) records into symbols. */
+    pub(crate) fn hook_dynamic_kernel_symbols(
+        machine: &Writable<ExportMachine>,
+        symbols: &Writable<DynamicKernelSymbols>,
+        session: &mut PerfSession) {
+        let time_field = session.time_data_ref();
+        let event = session.ksymbol_event();
+        let event_machine = machine.clone();
+        let event_symbols = symbols.clone();
+        let fmt = event.format();
+        let addr = fmt.get_field_ref_unchecked("addr");
+        let len = fmt.get_field_ref_unchecked("len");
+        let ksym_type = fmt.get_field_ref_unchecked("ksym_type");
+        let flags = fmt.get_field_ref_unchecked("flags");
+        let name = fmt.get_field_ref_unchecked("name[]");
+
+        event.add_callback(move |data| {
+            let fmt = data.format();
+            let full_data = data.full_data();
+            let data = data.event_data();
+
+            let parsed = || -> anyhow::Result<_> {
+                let time = time_field.get_u64(full_data)?;
+                let flags = fmt.get_u16(flags, data)?;
+                let unregister = flags & crate::perf_event::abi::PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER != 0;
+                let kind = DynamicKernelSymbolKind::from_ksym_type(fmt.get_u16(ksym_type, data)?);
+                let raw_name = fmt.get_str(name, data)?;
+                let name = qualified_name(kind.module_name(raw_name), raw_name);
+                Ok((time, fmt.get_u64(addr, data)?, fmt.get_u32(len, data)? as u64,
+                    kind, unregister, name))
+            };
+            let (time, addr, len, kind, unregister, name) = match parsed() {
+                Ok(record) => record,
+                Err(error) => {
+                    // Report non-parseable KSYMBOL records as lost events so
+                    // readers know lifecycle data is missing from the trace.
+                    event_machine.borrow().add_lost_events(1);
+                    return Err(error);
+                },
+            };
+
+            let mut symbols = event_symbols.borrow_mut();
+            if time < symbols.capture_start_time() {
+                return Ok(());
+            }
+            symbols.add_ksymbol_record(
+                time,
+                addr,
+                len,
+                kind,
+                unregister,
+                &name,
+                &mut event_machine.borrow_mut().strings);
+
+            Ok(())
+        });
+
+    }
+
     fn hook_to_perf_session(
         mut machine: ExportMachine,
         session: &mut PerfSession) -> anyhow::Result<Writable<ExportMachine>> {
@@ -940,6 +1029,14 @@ impl OSExportMachine {
 
             loss_machine.borrow().add_lost_events(lost);
 
+            Ok(())
+        });
+
+        let loss_machine = machine.clone();
+        // Log malformed KSYMBOL events as lost events so consumers know
+        // that lifecycle data is missing from this trace.
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            loss_machine.borrow().add_lost_events(1);
             Ok(())
         });
 
@@ -1474,8 +1571,22 @@ impl ModuleAccessor for ExportDevNodeLookup {
 impl ExportMachineOSHooks for ExportMachine {
     fn os_add_kernel_mappings_with(
         &mut self,
-        kernel_symbols: &mut impl ExportSymbolReader) {
-
+        kernel_symbols: &mut impl ExportSymbolReader,
+        mut dynamic_symbols: Option<&mut DynamicKernelSymbols>) {
+        /*
+         * Without dynamic kernel symbols, BPF symbols from kallsyms are not
+         * used, since they only describe what was loaded at finalization.
+         */
+        let withhold_bpf_names = dynamic_symbols.is_none();
+        if let Some(dynamic) = dynamic_symbols.as_deref_mut() {
+            dynamic.build_history(&self.strings);
+        }
+        let no_dynamic_symbols = DynamicKernelSymbols::default();
+        let dynamic = dynamic_symbols.as_deref().unwrap_or(&no_dynamic_symbols);
+        self.dynamic_kernel_ranges = dynamic.range_index().clone();
+        for process in self.procs.values_mut() {
+            process.clear_kernel_mappings();
+        }
         // Cached kernel symbol for in-memory matching.
         // name_id is interned once in Phase 2 so Phase 3 does not pay the
         // hash + bucket-walk + memcmp cost of strings.to_id for every
@@ -1507,6 +1618,10 @@ impl ExportMachineOSHooks for ExportMachine {
             return;
         }
 
+        let used_mapping_ids: HashSet<usize> = self.procs.values()
+            .flat_map(|process| process.mappings().iter().map(|mapping| mapping.id())
+                .chain(process.mapping_unloads().iter().map(|unload| unload.id())))
+            .collect();
         let mut all_addrs: Vec<u64> = all_addrs_set.into_iter().collect();
         all_addrs.sort();
 
@@ -1517,15 +1632,44 @@ impl ExportMachineOSHooks for ExportMachine {
 
         while kernel_symbols.next() {
             let start = kernel_symbols.start();
-            let end = kernel_symbols.end();
+            let mut end = kernel_symbols.end();
+            let name = kernel_symbols.name();
 
-            let has_match = match all_addrs.binary_search(&start) {
-                Ok(_) => true,
-                Err(i) => i < all_addrs.len() && all_addrs[i] < end,
-            };
+            if withhold_bpf_names &&
+                name.starts_with(BPF_MODULE) {
+                continue;
+            }
+
+            /* An unbounded or invalid kallsyms extent is represented by
+             * end == start. Do not turn that sentinel into a range. */
+            if end <= start {
+                continue;
+            }
+
+            /* Clipping can only shrink the original extent. */
+            let first = all_addrs.partition_point(|addr| *addr < start);
+            if first == all_addrs.len() || all_addrs[first] > end {
+                continue;
+            }
+
+            /*
+             * Addresses covered by dynamic kernel symbols are resolved from
+             * the dynamic symbols, not kallsyms.
+             */
+            if dynamic.any_contains(start) {
+                continue;
+            }
+
+            /*
+             * Never let an inferred kallsyms extent run into code that was
+             * loaded or unloaded during tracking.
+             */
+            end = dynamic.clip_end(start, end);
+
+            let has_match = all_addrs[first] <= end;
 
             if has_match {
-                let name_id = self.strings.to_id(kernel_symbols.name());
+                let name_id = self.strings.to_id(name);
                 matched_symbols.push(CachedKernelSymbol {
                     start,
                     end,
@@ -1533,7 +1677,39 @@ impl ExportMachineOSHooks for ExportMachine {
                 });
             }
         }
+
         // matched_symbols is sorted by start (kallsyms is sorted).
+
+        // Dynamic kernel code generations that any sample touched.
+        let mut generations: Vec<&DynamicKernelSymbol> = dynamic
+            .symbols()
+            .iter()
+            .filter(|symbol| {
+                match all_addrs.binary_search(&symbol.start()) {
+                    Ok(_) => true,
+                    Err(i) => i < all_addrs.len() && all_addrs[i] <= symbol.end(),
+                }
+            })
+            .collect();
+
+        // At equal load times, give observed registrations the higher mapping
+        // IDs so equal-extent mappings agree with the tracker's winner.
+        generations.sort_by_key(|symbol| (symbol.load_time(), symbol.load_observed()));
+
+        /* Sampled addresses inside any generation, which need time scoping */
+        let dynamic_addrs: HashSet<u64> = all_addrs.iter().copied()
+            .filter(|addr| dynamic.any_contains(*addr))
+            .collect();
+        let sample_index = DynamicKernelSampleIndex::build(&all_addrs, &generations);
+
+        let vmlinux_id = self.strings.to_id(VMLINUX_MODULE);
+        let bpf_id = self.strings.to_id(BPF_MODULE);
+        let dynamic_kernel_id = self.strings.to_id(KERNEL_MODULE);
+        let mut ip_times: Vec<(u64, u64)> = Vec::new();
+        let mut states: Vec<Option<usize>> = Vec::new();
+        let mut emitted: Vec<usize> = Vec::new();
+        let mut emitted_marks: Vec<bool> = Vec::new();
+        let mut time_ambiguous = 0u64;
 
         // Phase 3: For each process, assign symbols from the matched set.
         let mut seen = vec![false; matched_symbols.len()];
@@ -1548,9 +1724,12 @@ impl ExportMachineOSHooks for ExportMachine {
                 continue;
             }
 
+            while used_mapping_ids.contains(&self.map_index) {
+                self.map_index += 1;
+            }
             let mut kernel = ExportMapping::new(
                 0,
-                self.strings.to_id("vmlinux"),
+                vmlinux_id,
                 KERNEL_START,
                 KERNEL_END,
                 0,
@@ -1572,7 +1751,7 @@ impl ExportMachineOSHooks for ExportMachine {
                 };
 
                 let sym = &matched_symbols[idx];
-                if *addr >= sym.start && *addr < sym.end && !seen[idx] {
+                if *addr >= sym.start && *addr <= sym.end && !seen[idx] {
                     seen[idx] = true;
                     added += 1;
 
@@ -1591,10 +1770,104 @@ impl ExportMachineOSHooks for ExportMachine {
                     kernel.id(), kernel.start(), added);
             }
 
-            proc.add_mapping(kernel);
+            proc.add_kernel_mapping(kernel);
+
+            if generations.is_empty() || !addrs.iter().any(|addr| dynamic_addrs.contains(addr)) {
+                continue;
+            }
+
+            proc.get_kernel_ip_times(
+                |addr| dynamic_addrs.contains(&addr),
+                &mut ip_times,
+                &mut frames,
+                &self.callstacks);
+
+            if ip_times.is_empty() {
+                continue;
+            }
+
+            states.clear();
+            states.resize(ip_times.len(), None);
+            sample_index.resolve_live(&ip_times, &mut states, &mut emitted, &mut emitted_marks,
+                &generations, dynamic.capture_start_time());
+
+            /*
+             * Each generation becomes a mapping scoped to its load time.
+             * Its unload event ends that mapping's lifetime without
+             * synthesizing a replacement mapping over the address range.
+             *
+             * Only generations this process sampled while they were live
+             * are added, so readers that resolve by address without time
+             * do not see code the process never ran.
+             */
+            for &gen_index in &emitted {
+                let generation = generations[gen_index];
+                let unload_time = generation.unload_time();
+                while used_mapping_ids.contains(&self.map_index) {
+                    self.map_index += 1;
+                }
+                let mapping_id = self.map_index;
+                let filename_id = match self.strings.from_id(generation.name_id()) {
+                    Ok(name) if generation.kind() == DynamicKernelSymbolKind::Bpf ||
+                        bpf_function_name(name).is_some() => bpf_id,
+                    Ok(_) => dynamic_kernel_id,
+                    Err(err) => {
+                        warn!("Unable to resolve dynamic kernel symbol name: {}", err);
+                        dynamic_kernel_id
+                    },
+                };
+                let mut mapping = ExportMapping::new(
+                    generation.load_time().max(dynamic.capture_start_time()),
+                    filename_id,
+                    generation.start(),
+                    generation.end(),
+                    0,
+                    false,
+                    self.map_index,
+                    UnwindType::DWARF);
+
+                self.map_index += 1;
+
+                mapping.add_symbol(
+                    ExportSymbol::new(
+                        generation.name_id(),
+                        generation.start(),
+                        generation.end()));
+
+                proc.add_kernel_mapping(mapping);
+
+                if let Some(unload_time) = unload_time {
+                    proc.add_kernel_mapping_unload(
+                        ExportMappingUnload::new(
+                            unload_time,
+                            mapping_id,
+                            generation.start(),
+                            generation.end()));
+                }
+            }
+
+            /*
+             * Count addresses that only resolve correctly with time: their
+             * samples span generations or gaps, or another emitted
+             * generation's symbol also covers them.
+             */
+            time_ambiguous += count_ambiguous_dynamic_kernel_addresses(
+                &ip_times, &states, &generations, &emitted);
+        }
+
+        if time_ambiguous != 0 {
+            warn!("{} sampled dynamic kernel code addresses need time to resolve: \
+                within the same process they ran under more than one code generation \
+                (or while nothing was loaded there), or overlap another generation's \
+                symbol. Exported symbols are time scoped, but readers that resolve \
+                symbols by address alone (e.g. TraceEvent universal symbols) may \
+                attribute these frames to the wrong generation", time_ambiguous);
+        }
+
+        if let Some(dynamic) = dynamic_symbols {
+            dynamic.stats_mut().time_ambiguous_addresses = time_ambiguous;
         }
     }
-
     fn os_add_dynamic_symbol(
         &mut self,
         symbol: &DynamicSymbol) -> anyhow::Result<()> {
@@ -1737,6 +2010,14 @@ impl ExportBuilderHelp for RingBufSessionBuilder {
             .with_comm_records()
             .with_task_records();
 
+        if settings.os.dynamic_kernel_symbols {
+            if ksymbol_records_supported() {
+                kernel = kernel.with_ksymbol_records();
+            } else {
+                warn!("Dynamic kernel symbols were requested, but KSYMBOL records are not supported");
+            }
+        }
+
         if settings.cpu_profiling {
             let profiling = RingBufBuilder::for_profiling(settings.cpu_freq);
 
@@ -1794,12 +2075,28 @@ impl ExportSessionHelp for PerfSession {
 }
 
 #[cfg(target_os = "linux")]
+fn drain_until_capture_finished(
+    session: &mut PerfSession,
+    finished: impl Fn() -> bool) -> Result<(), std::array::TryFromSliceError> {
+    let mut result = Ok(());
+    while !finished() {
+        if let Err(err) = session.parse_until(&finished) {
+            if result.is_ok() {
+                result = Err(err);
+            }
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
 impl UniversalExporterOSHooks for UniversalExporter {
     fn os_parse_until(
         mut self,
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
-        let settings = self.settings()?;
+        // Universal exports always track dynamic kernel symbol load history.
+        let settings = self.settings()?.with_dynamic_kernel_symbols();
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
 
@@ -1823,9 +2120,12 @@ impl UniversalExporterOSHooks for UniversalExporter {
 
         let mut builder = self.run_build_hooks(builder)?;
 
-        let mut session = builder.build()?;
+        let mut session = builder.build_for_environment_capture()?;
 
         let exporter = session.build_exporter(settings)?;
+        let dynamic_symbols = Writable::new(DynamicKernelSymbols::default());
+        OSExportMachine::hook_dynamic_kernel_symbols(&exporter, &dynamic_symbols, &mut session);
+        self.dynamic_kernel_symbols = Some(dynamic_symbols);
 
         /* Put in closure so we can contain errors */
         let os_parse_loop = || {
@@ -1834,29 +2134,80 @@ impl UniversalExporterOSHooks for UniversalExporter {
             exporter.borrow_mut().mark_start();
             session.enable()?;
 
-            /* Spawn capture_environment in a background thread so that
-             * the ring buffers are already enabled when .NET diagnostic
-             * commands trigger runtime events (see issue #243). */
-            let env_handle = session.spawn_capture_environment();
+            let cancelled = AtomicBool::new(false);
+            std::thread::scope(|scope| -> anyhow::Result<()> {
+                let cancellation = BpfSnapshotCancellation(&cancelled);
+                let capture_start_time = session.ksymbol_capture_start_time();
+                let system_wide_ksymbols = session.has_system_wide_ksymbols() &&
+                    capture_start_time.is_some();
+                let lifecycle_missing = !system_wide_ksymbols && ksymbol_records_supported();
+                if lifecycle_missing {
+                    /*
+                     * The load history would be incomplete, so do not use dynamic
+                     * kernel symbols, including stale BPF names in kallsyms.
+                     */
+                    self.dynamic_kernel_symbols = None;
+                } else if let Some(symbols) = &self.dynamic_kernel_symbols {
+                    symbols.borrow_mut().set_capture_start_time(capture_start_time.unwrap_or(0));
+                }
+                /* Capture environment while perf rings are being consumed. */
+                let capture_environment = session.capture_environment_job();
+                if lifecycle_missing {
+                    warn!("Skipping BPF snapshot because system-wide kernel symbol \
+                        lifecycle collection was unavailable");
+                }
+                let cancelled = &cancelled;
+                let snapshot = scope.spawn(move || -> Option<Vec<LoadedBpfFunction>> {
+                    capture_environment();
+                    if system_wide_ksymbols {
+                        loaded_bpf_functions(cancelled)
+                    } else {
+                        None
+                    }
+                });
+                let mut result = session.parse_until(until);
+                // The worker can finish a batch after recording stops.
+                let snapshot_stop_time = ExportMachine::qpc_time();
+                let snapshot_completed = snapshot.is_finished();
+                cancellation.0.store(true, Ordering::Relaxed);
+                let disable_result = session.disable();
+                if disable_result.is_ok() {
+                    exporter.borrow_mut().mark_end();
+                }
 
-            session.parse_until(until)?;
-            session.disable()?;
-            exporter.borrow_mut().mark_end();
+                if let Err(err) = drain_until_capture_finished(&mut session, || snapshot.is_finished()) {
+                    if result.is_ok() {
+                        result = Err(err);
+                    }
+                }
 
-            /* When the session is disabled very early (for example, because
-             * the memory limit is reached immediately), the environment-capture
-             * thread may spend several minutes waiting for ring-buffer space on
-             * systems with many processes or modules. Continue parsing
-             * concurrently so the writer can finish promptly. */
-            while !env_handle.is_finished() {
+                let snapshot_result = snapshot.join().map_err(|_| {
+                    anyhow::anyhow!("Environment or BPF snapshot thread panicked")
+                });
+                result?;
+                disable_result?;
+                let functions = snapshot_result?;
+                if let (true, Some(symbols)) = (system_wide_ksymbols, &self.dynamic_kernel_symbols) {
+                    if let Some(functions) = functions {
+                        if !snapshot_completed {
+                            warn!("BPF snapshot did not complete before recording stopped; \
+                                using completed batches observed before the stop");
+                        }
+                        snapshot_bpf_programs(
+                            &mut exporter.borrow_mut(), &mut symbols.borrow_mut(),
+                            functions, snapshot_stop_time, system_wide_ksymbols);
+                    } else {
+                        warn!("BPF snapshot did not complete before recording stopped; discarding it");
+                    }
+                }
                 session.parse_all()?;
-            }
+                Ok(())
+            })?;
 
-            /* Wait for the background capture to finish */
-            let _ = env_handle.join();
-
-            /* Parse any remaining data including in-process events. */
-            session.parse_all()?;
+            /* Hand dynamic kernel symbols to the machine for finalization. */
+            let dynamic_symbols = self.dynamic_kernel_symbols.take()
+                .map(|symbols| std::mem::take(&mut *symbols.borrow_mut()));
+            exporter.borrow_mut().set_dynamic_kernel_symbols(dynamic_symbols);
 
             self.run_parsed_hooks(&exporter)?;
 
@@ -1878,8 +2229,11 @@ impl UniversalExporterOSHooks for UniversalExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::helpers::exporting::graph::ExportGraph;
     use std::io::{Error, ErrorKind};
     use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::Arc;
     use std::os::linux::fs::MetadataExt;
 
     use crate::tracefs::TraceFS;
@@ -1893,14 +2247,19 @@ mod tests {
         Header,
         PERF_RECORD_LOST,
         PERF_RECORD_LOST_SAMPLES,
+        PERF_RECORD_KSYMBOL,
     };
     use crate::helpers::callstack::CallstackHelper;
+    use super::bpf_snapshot::{bpf_kallsyms_names, finish_bpf_snapshot_batch, BpfSnapshotFunction, PinnedBpfProgram};
 
     use graph::{DefaultExportGraphMetricValueConverter, ExportGraphMetricValueConverter};
 
     struct LostDataSource {
         records: Vec<Vec<u8>>,
         index: usize,
+        finish_on_empty: Option<Arc<AtomicBool>>,
+        fail_disable: bool,
+        common_attributes: bool,
     }
 
     impl LostDataSource {
@@ -1909,6 +2268,9 @@ mod tests {
             Self {
                 records,
                 index: 0,
+                finish_on_empty: None,
+                fail_disable: false,
+                common_attributes: false,
             }
         }
     }
@@ -1919,7 +2281,11 @@ mod tests {
         }
 
         fn disable(&mut self) -> std::io::Result<()> {
-            Ok(())
+            if self.fail_disable {
+                Err(Error::new(ErrorKind::Other, "disable failed"))
+            } else {
+                Ok(())
+            }
         }
 
         fn target_pids(&self) -> Option<&[i32]> {
@@ -1947,6 +2313,9 @@ mod tests {
             &mut self,
             _timeout: std::time::Duration) -> Option<PerfData<'_>> {
             if self.index == self.records.len() {
+                if let Some(finished) = &self.finish_on_empty {
+                    finished.store(true, Ordering::Relaxed);
+                }
                 return None;
             }
 
@@ -1954,7 +2323,13 @@ mod tests {
             self.index += 1;
 
             Some(PerfData {
-                ancillary: Default::default(),
+                ancillary: if self.common_attributes {
+                    use crate::perf_event::rb::{CpuRingBuf, RingBufBuilder};
+                    CpuRingBuf::new(0, Rc::new(RingBufBuilder::common_attributes()))
+                        .ancillary()
+                } else {
+                    Default::default()
+                },
                 raw_data: &self.records[index],
             })
         }
@@ -1963,8 +2338,21 @@ mod tests {
         }
 
         fn more(&self) -> bool {
-            self.index < self.records.len()
+            self.fail_disable || self.index < self.records.len()
         }
+    }
+
+    #[test]
+    fn failed_disable_still_finishes_worker_drain() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut source = LostDataSource::new(vec![]);
+        source.finish_on_empty = Some(Arc::clone(&finished));
+        source.fail_disable = true;
+        let mut session = PerfSession::new(Box::new(source));
+        session.enable().unwrap();
+        assert!(session.disable().is_err());
+        drain_until_capture_finished(&mut session, || finished.load(Ordering::Relaxed)).unwrap();
+        assert!(finished.load(Ordering::Relaxed));
     }
 
     fn lost_record(
@@ -1999,6 +2387,1012 @@ mod tests {
         session.parse_all().unwrap();
 
         assert_eq!(8, exporter.borrow().lost_events());
+    }
+
+    #[test]
+    fn ksymbol_records_before_capture_start_are_ignored() {
+        use crate::perf_event::abi::{
+            PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
+        };
+        let record = |time: u64, address: u64, flags: u16, name: &str| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&address.to_ne_bytes());
+            payload.extend_from_slice(&64u32.to_ne_bytes());
+            payload.extend_from_slice(&PERF_RECORD_KSYMBOL_TYPE_BPF.to_ne_bytes());
+            payload.extend_from_slice(&flags.to_ne_bytes());
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+            while payload.len() % 8 != 0 {
+                payload.push(0);
+            }
+            payload.extend_from_slice(&10u32.to_ne_bytes());
+            payload.extend_from_slice(&10u32.to_ne_bytes());
+            payload.extend_from_slice(&time.to_ne_bytes());
+            payload.extend_from_slice(&1u64.to_ne_bytes());
+            let mut record = Vec::new();
+            Header::write(PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+            record
+        };
+        let mut source = LostDataSource::new(vec![
+            record(10, BPF_X, 0, "old"),
+            record(30, BPF_X, 0, "new"),
+            record(40, BPF_X + 128, PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, "preloaded"),
+        ]);
+        source.common_attributes = true;
+        let mut session = PerfSession::new(Box::new(source));
+        let exporter = session.build_exporter(
+            ExportSettings::new(CallstackHelper::new()).without_process_fs()).unwrap();
+        let symbols = hook_symbols(&exporter, &mut session, 20);
+        session.parse_all().unwrap();
+
+        let mut machine = exporter.borrow_mut();
+        hand_off(&mut machine, &symbols);
+        for time in [15, 25, 35, 45] {
+            add_kernel_sample(&mut machine, 10, time, &[BPF_X, BPF_X + 128]);
+        }
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 25));
+        assert_eq!(Some("[bpf] new".to_string()), resolve_kernel(&machine, 10, BPF_X, 35));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 128, 15));
+        assert_eq!(Some("[bpf] preloaded".to_string()),
+            resolve_kernel(&machine, 10, BPF_X + 128, 25));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 128, 45));
+    }
+
+    #[test]
+    fn ring_loss_keeps_best_effort_lifecycle_symbols() {
+        let mut source = LostDataSource::new(vec![lost_record(PERF_RECORD_LOST, &[1, 3])]);
+        source.common_attributes = true;
+        let mut session = PerfSession::new(Box::new(source));
+        let exporter = session.build_exporter(
+            ExportSettings::new(CallstackHelper::new()).without_process_fs()).unwrap();
+        session.parse_all().unwrap();
+
+        let mut machine = exporter.borrow_mut();
+        assert_eq!(3, machine.lost_events());
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] a");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] a");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![
+            (BPF_X, BPF_X + 63, "[bpf] final"),
+        ]));
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+    }
+
+    #[test]
+    fn ring_loss_without_lifecycle_subscription_preserves_native_symbols() {
+        let source = LostDataSource::new(vec![lost_record(PERF_RECORD_LOST, &[1, 3])]);
+        let mut session = PerfSession::new(Box::new(source));
+        let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+        let exporter = session.build_exporter(settings).unwrap();
+        session.parse_all().unwrap();
+        assert_eq!(3, exporter.borrow().lost_events());
+
+        let mut machine = exporter.borrow_mut();
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "native")]));
+        assert_eq!(Some("native".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+    }
+
+    #[test]
+    fn final_bpf_names_are_withheld_without_dynamic_kernel_symbols() {
+        for (mut symbols, expected) in [
+            (None, None),
+            (Some(DynamicKernelSymbols::new(0)), Some("[bpf] final".to_string())),
+        ] {
+            let mut session = PerfSession::new(Box::new(LostDataSource::new(Vec::new())));
+            let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+            let exporter = session.build_exporter(settings).unwrap();
+            let mut machine = exporter.borrow_mut();
+            add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+            machine.add_kernel_mappings_with(&mut KallsymsMock::new(vec![
+                (BPF_X, BPF_X + 63, "[bpf] final"),
+            ]), symbols.as_mut());
+            assert_eq!(expected, resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        }
+    }
+
+    #[test]
+    fn malformed_ksymbol_counts_lost_event_and_keeps_symbols() {
+        let mut malformed = Vec::new();
+        Header::write(PERF_RECORD_KSYMBOL, 0, &[0; 4], &mut malformed);
+        let mut session = PerfSession::new(Box::new(LostDataSource::new(vec![malformed])));
+        let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+        let exporter = session.build_exporter(settings).unwrap();
+        let symbols = hook_symbols(&exporter, &mut session, 0);
+
+        session.parse_all().unwrap();
+        let mut machine = exporter.borrow_mut();
+        hand_off(&mut machine, &symbols);
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X]);
+        assert_eq!(1, machine.lost_events());
+        finalize(&mut machine, &mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "[bpf] old")]));
+        assert_eq!(Some("[bpf] old".to_string()), resolve_kernel(&machine, 10, BPF_X, 2 * SEC));
+    }
+
+    #[test]
+    fn untimed_ksymbol_counts_lost_event_and_reaches_other_callbacks() {
+        use std::cell::RefCell;
+        use crate::perf_event::abi::{
+            PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&BPF_X.to_ne_bytes());
+        payload.extend_from_slice(&64u32.to_ne_bytes());
+        payload.extend_from_slice(&PERF_RECORD_KSYMBOL_TYPE_BPF.to_ne_bytes());
+        payload.extend_from_slice(&PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER.to_ne_bytes());
+        payload.extend_from_slice(b"old\0");
+        let mut record = Vec::new();
+        Header::write(PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+
+        let mut session = PerfSession::new(Box::new(LostDataSource::new(vec![record])));
+        let settings = ExportSettings::new(CallstackHelper::new()).without_process_fs();
+        let exporter = session.build_exporter(settings).unwrap();
+        let symbols = hook_symbols(&exporter, &mut session, 0);
+        let seen = Rc::new(RefCell::new(0));
+        let seen_callback = seen.clone();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let errors_callback = errors.clone();
+        session.set_event_error_callback(move |event, _| {
+            errors_callback.borrow_mut().push(event.name().to_owned());
+        });
+        session.ksymbol_event().add_callback(move |_| {
+            *seen_callback.borrow_mut() += 1;
+            Ok(())
+        });
+
+        session.parse_all().unwrap();
+        assert_eq!(1, *seen.borrow());
+        assert_eq!(&["__ksymbol"], errors.borrow().as_slice());
+        let mut machine = exporter.borrow_mut();
+        hand_off(&mut machine, &symbols);
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X]);
+        assert_eq!(1, machine.lost_events());
+        finalize(&mut machine, &mut KallsymsMock::new(vec![(BPF_X, BPF_X + 63, "[bpf] old")]));
+        assert_eq!(Some("[bpf] old".to_string()), resolve_kernel(&machine, 10, BPF_X, 2 * SEC));
+    }
+
+    struct KallsymsMock {
+        symbols: Vec<(u64, u64, &'static str)>,
+        index: usize,
+        resets: usize,
+    }
+
+    impl KallsymsMock {
+        fn new(symbols: Vec<(u64, u64, &'static str)>) -> Self {
+            Self {
+                symbols,
+                index: 0,
+                resets: 0,
+            }
+        }
+    }
+
+    impl ExportSymbolReader for KallsymsMock {
+        fn reset(&mut self) {
+            self.index = 0;
+            self.resets += 1;
+        }
+
+        fn next(&mut self) -> bool {
+            if self.index < self.symbols.len() {
+                self.index += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn start(&self) -> u64 { self.symbols[self.index - 1].0 }
+
+        fn end(&self) -> u64 { self.symbols[self.index - 1].1 }
+
+        fn name(&self) -> &str { self.symbols[self.index - 1].2 }
+
+        fn demangle(&mut self) -> Option<String> { None }
+    }
+
+    const SEC: u64 = 1_000_000_000;
+    const BPF_X: u64 = 0xffffffffc0001000;
+
+    fn kernel_test_machine() -> ExportMachine {
+        let settings = ExportSettings::new(CallstackHelper::new())
+            .without_process_fs();
+
+        let mut machine = ExportMachine::new(settings);
+        machine.set_dynamic_kernel_symbols(Some(DynamicKernelSymbols::new(0)));
+        machine
+    }
+
+    #[test]
+    fn snapshot_keeps_only_observations_before_stop() {
+        let mut machine = kernel_test_machine();
+        let functions = vec![
+            LoadedBpfFunction {
+                time: 2 * SEC, start: BPF_X, len: 64, name: "before".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            },
+            LoadedBpfFunction {
+                time: 4 * SEC, start: BPF_X + 128, len: 64, name: "after".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            },
+            LoadedBpfFunction {
+                time: 3 * SEC, start: BPF_X + 256, len: 64, name: "at_stop".to_string(),
+                name_is_exact: true, tag_is_known: true,
+            },
+        ];
+        snapshot(&mut machine, functions, 3 * SEC, true);
+        build_history(&mut machine);
+        assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 2 * SEC).is_some());
+        assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X + 128, 4 * SEC).is_none());
+        assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X + 256, 3 * SEC).is_some());
+    }
+
+    #[test]
+    fn finalization_reconciles_snapshots_without_kernel_samples() {
+        let mut machine = kernel_test_machine();
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 2 * SEC, start: BPF_X, len: 64, name: "before".to_string(),
+            name_is_exact: true, tag_is_known: true,
+        }], u64::MAX, true);
+        assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 2 * SEC).is_none());
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 2 * SEC).is_some());
+    }
+
+    #[test]
+    fn missing_system_wide_lifecycle_does_not_backdate_reused_bpf_address() {
+        let mut machine = kernel_test_machine();
+        machine.set_dynamic_kernel_symbols(None);
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 3 * SEC, start: BPF_X, len: 64,
+            name: "bpf_prog_replacement".to_string(),
+            name_is_exact: true, tag_is_known: true,
+        }], u64::MAX, false);
+        add_kernel_sample(&mut machine, 10, SEC, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 4 * SEC, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![
+            (BPF_X, BPF_X + 63, "[bpf] bpf_prog_replacement"),
+        ]));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 4 * SEC));
+    }
+
+    #[test]
+    fn snapshot_reads_reused_address_while_replacement_is_pinned() {
+        use std::io::{Cursor, ErrorKind, Read};
+        use std::os::unix::net::UnixStream;
+
+        let tag = [0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef];
+        let old = "bpf_prog_1234567890abcdef_old";
+        let new = "bpf_prog_1234567890abcdef_new";
+        let subprogram = "bpf_prog_0123456789abcdef_sub";
+        let mut kallsyms = Cursor::new(format!("{:016x} t {} [bpf]\n", BPF_X, old).into_bytes());
+        let cancelled = AtomicBool::new(false);
+        let old_names = bpf_kallsyms_names(&mut kallsyms, &HashSet::from([BPF_X]), &cancelled).unwrap().unwrap();
+        assert_eq!(Some(&old.to_string()), old_names.get(&BPF_X));
+
+        let (pin, mut observer) = UnixStream::pair().unwrap();
+        observer.set_nonblocking(true).unwrap();
+        let programs = vec![PinnedBpfProgram {
+            _fd: Some(pin.into()),
+            functions: vec![
+                BpfSnapshotFunction {
+                    time: 2 * SEC, start: BPF_X, len: 64, tag,
+                    tag_is_known: true, prog_name: "new".to_string(),
+                },
+                BpfSnapshotFunction {
+                    time: 2 * SEC, start: BPF_X + 128, len: 64, tag,
+                    tag_is_known: false, prog_name: "new".to_string(),
+                },
+            ],
+        }];
+        *kallsyms.get_mut() = format!(
+            "{:016x} t {} [bpf]\n{:016x} t {} [bpf]\n",
+            BPF_X, new, BPF_X + 128, subprogram).into_bytes();
+
+        let functions = finish_bpf_snapshot_batch(programs, &cancelled, |addresses| {
+            assert_eq!(ErrorKind::WouldBlock, observer.read(&mut [0]).unwrap_err().kind());
+            bpf_kallsyms_names(&mut kallsyms, addresses, &cancelled).unwrap()
+        }).unwrap();
+        assert_eq!(0, observer.read(&mut [0]).unwrap());
+        assert_eq!(new, functions[0].name);
+        assert!(functions[0].name_is_exact);
+        assert_eq!(subprogram, functions[1].name);
+        assert!(functions[1].name_is_exact);
+
+        let mut machine = kernel_test_machine();
+        let expected = format!("[bpf] {}", new);
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, &expected);
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 64, true, &expected);
+        snapshot(&mut machine, functions, u64::MAX, true);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 5 * SEC, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some(expected), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 5 * SEC));
+    }
+
+    #[test]
+    fn completed_snapshot_uses_each_function_observation_time() {
+        let mut machine = kernel_test_machine();
+        add_event(&mut machine, 2 * SEC, BPF_X, 64,
+            DynamicKernelSymbolKind::Bpf, false, "[bpf] replacement");
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 3 * SEC, start: BPF_X, len: 64, name: "replacement".to_string(),
+            name_is_exact: true,
+            tag_is_known: true,
+        }], u64::MAX, true);
+        build_history(&mut machine);
+        build_history(&mut machine);
+        assert_eq!(None, machine.dynamic_kernel_symbols().unwrap().find(BPF_X, SEC));
+        assert_eq!(2 * SEC, machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 3 * SEC).unwrap().load_time());
+        assert_eq!(0, machine.dynamic_kernel_symbols().unwrap().stats().snapshot_symbols);
+    }
+
+    #[test]
+    fn synthesized_snapshot_preserves_observed_bpf_name_and_unload() {
+        let mut machine = kernel_test_machine();
+        let exact = "[bpf] bpf_prog_1234567890abcdef_btf_function";
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, exact);
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 64, true, exact);
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 2 * SEC, start: BPF_X, len: 64,
+            name: "bpf_prog_1234567890abcdef_program".to_string(),
+            name_is_exact: false,
+            tag_is_known: true,
+        }], u64::MAX, true);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 5 * SEC, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some(exact.to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 5 * SEC));
+        assert_eq!(0, machine.dynamic_kernel_symbols().unwrap().stats().snapshot_symbols);
+    }
+
+    #[test]
+    fn snapshot_names_bracketed_nameless_bpf_generation() {
+        let mut machine = kernel_test_machine();
+        let name = "[bpf] bpf_prog_1234567890abcdef_program";
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] ");
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 64, true, "[bpf] ");
+        add_bpf(&mut machine, 5 * SEC, BPF_X, 64, false, "[bpf] later");
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 2 * SEC, start: BPF_X, len: 64,
+            name: "bpf_prog_1234567890abcdef_program".to_string(),
+            name_is_exact: false, tag_is_known: true,
+        }], u64::MAX, true);
+        for time in [SEC + 1, 3 * SEC, 4 * SEC, 5 * SEC] {
+            add_kernel_sample(&mut machine, 10, time, &[BPF_X]);
+        }
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some(name.to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(Some(name.to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 4 * SEC));
+        assert_eq!(Some("[bpf] later".to_string()), resolve_kernel(&machine, 10, BPF_X, 5 * SEC));
+    }
+
+    #[test]
+    fn synthesized_snapshot_with_different_tag_still_replaces_conflict() {
+        let mut machine = kernel_test_machine();
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] bpf_prog_1234567890abcdef_old");
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 2 * SEC, start: BPF_X, len: 64,
+            name: "bpf_prog_fedcba0987654321_new".to_string(),
+            name_is_exact: false,
+            tag_is_known: true,
+        }], u64::MAX, true);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(
+            Some("[bpf] bpf_prog_fedcba0987654321_new".to_string()),
+            resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+    }
+
+    #[test]
+    fn synthesized_subprogram_without_tag_preserves_observed_lifetime() {
+        let mut machine = kernel_test_machine();
+        let exact = "[bpf] bpf_prog_1234567890abcdef_subprogram";
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, exact);
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 64, true, exact);
+        snapshot(&mut machine, vec![LoadedBpfFunction {
+            time: 2 * SEC, start: BPF_X, len: 64,
+            name: "bpf_prog_fedcba0987654321_program".to_string(),
+            name_is_exact: false,
+            tag_is_known: false,
+        }], u64::MAX, true);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 5 * SEC, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some(exact.to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 5 * SEC));
+    }
+
+    fn add_kernel_sample(
+        machine: &mut ExportMachine,
+        pid: u32,
+        time: u64,
+        frames: &[u64]) {
+        let cpu = machine.sample_kind("cpu");
+
+        machine.add_sample(
+            time,
+            MetricValue::Count(1),
+            pid,
+            pid,
+            0,
+            cpu,
+            frames).unwrap();
+    }
+
+    fn resolve_kernel(
+        machine: &ExportMachine,
+        pid: u32,
+        ip: u64,
+        time: u64) -> Option<String> {
+        let mapping = machine.find_process(pid)?.find_mapping(ip, Some(time))?;
+
+        for symbol in mapping.symbols() {
+            if ip >= symbol.start() && ip <= symbol.end() {
+                return Some(
+                    machine.strings().from_id(symbol.name_id()).unwrap().to_string());
+            }
+        }
+
+        None
+    }
+
+    fn add_bpf(
+        machine: &mut ExportMachine,
+        time: u64,
+        addr: u64,
+        len: u64,
+        unregister: bool,
+        name: &str) {
+        add_event(machine, time, addr, len, DynamicKernelSymbolKind::Bpf, unregister, name);
+    }
+
+    fn dynamic_symbols(machine: &mut ExportMachine) -> &mut DynamicKernelSymbols {
+        machine.dynamic_kernel_symbols.get_or_insert_with(DynamicKernelSymbols::default)
+    }
+
+    fn add_event(
+        machine: &mut ExportMachine,
+        time: u64,
+        addr: u64,
+        len: u64,
+        kind: DynamicKernelSymbolKind,
+        unload: bool,
+        name: &str) {
+        let name_id = machine.intern(name);
+        dynamic_symbols(machine).add_event(time, addr, len, kind, unload, name_id);
+    }
+
+    fn add_ksymbol(
+        machine: &mut ExportMachine,
+        time: u64,
+        addr: u64,
+        len: u64,
+        kind: DynamicKernelSymbolKind,
+        unload: bool,
+        name: &str) {
+        let symbols = machine.dynamic_kernel_symbols.get_or_insert_with(DynamicKernelSymbols::default);
+        symbols.add_ksymbol_record(time, addr, len, kind, unload, name, &mut machine.strings);
+    }
+
+    fn add_loaded(
+        machine: &mut ExportMachine,
+        time: u64,
+        addr: u64,
+        len: u64,
+        kind: DynamicKernelSymbolKind,
+        name: &str) {
+        let name_id = machine.intern(name);
+        dynamic_symbols(machine).add_loaded_symbol(time, addr, len, kind, name_id, SnapshotName::Exact);
+    }
+
+    fn build_history(machine: &mut ExportMachine) {
+        let strings = &machine.strings;
+        machine.dynamic_kernel_symbols.as_mut().unwrap().build_history(strings);
+    }
+
+    fn snapshot(
+        machine: &mut ExportMachine,
+        functions: Vec<LoadedBpfFunction>,
+        stop_time: u64,
+        system_wide_ksymbols: bool) {
+        let mut symbols = machine.dynamic_kernel_symbols.take();
+        let mut discarded = DynamicKernelSymbols::default();
+        snapshot_bpf_programs(machine, symbols.as_mut().unwrap_or(&mut discarded),
+            functions, stop_time, system_wide_ksymbols);
+        machine.dynamic_kernel_symbols = symbols;
+    }
+
+    /* Finalizes with the machine's dynamic kernel symbols, like add_kernel_mappings(). */
+    fn finalize(
+        machine: &mut ExportMachine,
+        kernel_symbols: &mut impl ExportSymbolReader) {
+        let mut symbols = machine.dynamic_kernel_symbols.take();
+        machine.add_kernel_mappings_with(kernel_symbols, symbols.as_mut());
+        machine.dynamic_kernel_symbols = symbols;
+    }
+
+    fn hook_symbols(
+        exporter: &Writable<ExportMachine>,
+        session: &mut PerfSession,
+        capture_start_time: u64) -> Writable<DynamicKernelSymbols> {
+        let symbols = Writable::new(DynamicKernelSymbols::new(capture_start_time));
+        OSExportMachine::hook_dynamic_kernel_symbols(exporter, &symbols, session);
+        symbols
+    }
+
+    fn hand_off(
+        machine: &mut ExportMachine,
+        symbols: &Writable<DynamicKernelSymbols>) {
+        machine.set_dynamic_kernel_symbols(Some(std::mem::take(&mut *symbols.borrow_mut())));
+    }
+
+    #[test]
+    fn tied_snapshot_projection_prefers_observed_replacement() {
+        let mut machine = kernel_test_machine();
+        add_bpf(&mut machine, 10, BPF_X, 64, false, "[bpf] old");
+        add_bpf(&mut machine, 20, BPF_X, 64, true, "[bpf] old");
+        add_bpf(&mut machine, 20, BPF_X, 64, false, "[bpf] replacement");
+        add_loaded(&mut machine, 
+            20, BPF_X, 64, DynamicKernelSymbolKind::Bpf, "[bpf] old");
+        for time in [19, 20, 21] {
+            add_kernel_sample(&mut machine, 10, time, &[BPF_X]);
+        }
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+
+        let winner = machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 20).unwrap();
+        assert_eq!("[bpf] replacement", machine.strings().from_id(winner.name_id()).unwrap());
+        assert_eq!(Some("[bpf] old".to_string()), resolve_kernel(&machine, 10, BPF_X, 19));
+        assert_eq!(Some("[bpf] replacement".to_string()), resolve_kernel(&machine, 10, BPF_X, 20));
+        assert_eq!(Some("[bpf] replacement".to_string()), resolve_kernel(&machine, 10, BPF_X, 21));
+    }
+
+    #[test]
+    fn kernel_mappings_order_records_from_independently_drained_cpus() {
+        let mut machine = kernel_test_machine();
+        add_event(&mut machine, 2 * SEC, BPF_X, 64,
+            DynamicKernelSymbolKind::Bpf, true, "[bpf] a");
+        add_event(&mut machine, SEC, BPF_X, 64,
+            DynamicKernelSymbolKind::Bpf, false, "[bpf] a");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
+        let mut kallsyms = KallsymsMock::new(vec![]);
+        finalize(&mut machine, &mut kallsyms);
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn manual_and_perf_lifecycle_records_are_reconciled_together() {
+        let mut machine = kernel_test_machine();
+        add_event(&mut machine, SEC, BPF_X, 64,
+            DynamicKernelSymbolKind::Bpf, false, "[bpf] a");
+        add_event(&mut machine, 2 * SEC, BPF_X, 64,
+            DynamicKernelSymbolKind::Bpf, true, "[bpf] a");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn refreshing_kernel_mappings_replaces_old_projections() {
+        let mut machine = kernel_test_machine();
+        let filename = machine.intern("manual");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X]);
+        machine.procs.get_mut(&10).unwrap().add_mapping(
+            ExportMapping::new(0, filename, 100, 199, 0, false, 0, UnwindType::DWARF));
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] a");
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] a");
+        for _ in 0..2 {
+            finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+            let process = machine.find_process(10).unwrap();
+            assert_eq!(Some(0), process.find_mapping(100, Some(3 * SEC)).map(|mapping| mapping.id()));
+            assert_eq!(3, process.mappings().len());
+            assert_eq!(1, process.mapping_unloads().len());
+            assert_eq!(Some("[bpf] a".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+            assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 3 * SEC));
+        }
+    }
+
+    #[test]
+    fn same_time_lifecycle_pairs_do_not_leave_replacements_live() {
+        let mut machine = kernel_test_machine();
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] old");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, false, "[bpf] new");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] old");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] new");
+        add_kernel_sample(&mut machine, 10, SEC + 1, &[BPF_X]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC + 1, &[BPF_X]);
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+        assert_eq!(Some("[bpf] old".to_string()), resolve_kernel(&machine, 10, BPF_X, SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+    }
+
+    #[test]
+    fn overlapping_trampoline_page_extents_keep_only_known_starts() {
+        let mut machine = kernel_test_machine();
+        let a = "[bpf] bpf_trampoline_1";
+        let b = "[bpf] bpf_trampoline_2";
+        add_ksymbol(&mut machine, SEC, BPF_X, 4096, DynamicKernelSymbolKind::Bpf, false, a);
+        add_ksymbol(&mut machine, 2 * SEC, BPF_X + 128, 4096, DynamicKernelSymbolKind::Bpf, false, b);
+        add_ksymbol(&mut machine, 3 * SEC, BPF_X, 4096, DynamicKernelSymbolKind::Bpf, true, a);
+        for (time, addr) in [(2 * SEC + 1, BPF_X), (2 * SEC + 1, BPF_X + 1),
+            (3 * SEC + 1, BPF_X + 128), (3 * SEC + 1, BPF_X + 129)] {
+            add_kernel_sample(&mut machine, 10, time, &[addr]);
+        }
+        finalize(&mut machine, &mut KallsymsMock::new(vec![
+            (BPF_X + 1, BPF_X + 127, "unrelated"),
+            (BPF_X + 129, BPF_X + 255, "unrelated"),
+        ]));
+        assert_eq!(Some(a.to_string()), resolve_kernel(&machine, 10, BPF_X, 2 * SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 1, 2 * SEC + 1));
+        assert_eq!(Some(b.to_string()), resolve_kernel(&machine, 10, BPF_X + 128, 3 * SEC + 1));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 129, 3 * SEC + 1));
+    }
+
+    #[test]
+    fn out_of_line_symbols_preserve_bpf_and_kernel_module_identity() {
+        let mut machine = kernel_test_machine();
+        let cases = [
+            (DynamicKernelSymbolKind::Bpf, "bpf_prog_test", "[bpf]"),
+            (DynamicKernelSymbolKind::OutOfLine, "bpf_trampoline_123", "[bpf]"),
+            (DynamicKernelSymbolKind::OutOfLine, "bpf_dispatcher_xdp", "[bpf]"),
+            (DynamicKernelSymbolKind::OutOfLine, "ftrace_trampoline", "[kernel]"),
+            (DynamicKernelSymbolKind::OutOfLine, "kprobe_page", "[kernel]"),
+            (DynamicKernelSymbolKind::Other(99), "unknown", "[kernel]"),
+        ];
+
+        for (index, (kind, name, module)) in cases.iter().enumerate() {
+            let address = BPF_X + index as u64 * 128;
+            let formatted = qualified_name(kind.module_name(name), name);
+            add_event(&mut machine, 10, address, 64, *kind, false, &formatted);
+            add_event(&mut machine, 30, address, 64, *kind, true, &formatted);
+            add_kernel_sample(&mut machine, 10, 20, &[address]);
+            assert_eq!(format!("{} {}", module, name), formatted);
+        }
+        finalize(&mut machine, &mut KallsymsMock::new(vec![]));
+
+        for (index, (_, name, module)) in cases.iter().enumerate() {
+            let address = BPF_X + index as u64 * 128;
+            let mapping = machine.find_process(10).unwrap().find_mapping(address, Some(20)).unwrap();
+            assert_eq!(*module, machine.strings().from_id(mapping.filename_id()).unwrap());
+            assert_eq!(Some(format!("{} {}", module, name)), resolve_kernel(&machine, 10, address, 20));
+            assert_eq!(None, resolve_kernel(&machine, 10, address, 30));
+        }
+    }
+
+    #[test]
+    fn graph_resolves_reused_bpf_caller_at_each_sample_time() {
+        let mut machine = kernel_test_machine();
+        add_bpf(&mut machine, SEC, BPF_X, 64, false, "[bpf] a");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 64, true, "[bpf] a");
+        add_bpf(&mut machine, 3 * SEC, BPF_X, 64, false, "[bpf] b");
+        for time in [SEC + 1, 2 * SEC + 1, 3 * SEC + 1] {
+            add_kernel_sample(&mut machine, 10, time, &[0xffffffff81000000, BPF_X]);
+        }
+        let mut kallsyms = KallsymsMock::new(vec![]);
+        finalize(&mut machine, &mut kallsyms);
+
+        let mut graph = ExportGraph::new();
+        let cpu = machine.sample_kind("cpu");
+        graph.add_samples(&machine, machine.find_process(10).unwrap(), cpu, None);
+        let children = graph.nodes()[graph.root_node()].children();
+        assert_eq!(3, children.len());
+        let methods: Vec<&str> = children.iter().map(|id| {
+            graph.strings().from_id(graph.nodes()[*id].target().method()).unwrap()
+        }).collect();
+        assert!(methods.contains(&"[bpf] a"));
+        assert!(methods.contains(&"[bpf] b"));
+        assert!(methods.contains(&""));
+    }
+
+    #[test]
+    fn kernel_mappings_scope_bpf_symbols_by_time() {
+        let mut machine = kernel_test_machine();
+
+        let static_fn = 0xffffffff81000000;
+        let tail_fn = BPF_X - 0x100;
+        let live = BPF_X + 0x4000;
+
+        /*
+         * Program A [X, X+256) lives [1s, 2s), program B [X, X+128) lives
+         * [3s, 4s). Both are gone by finalization.
+         */
+        add_bpf(&mut machine, SEC, BPF_X, 256, false, "[bpf] bpf_prog_a");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 256, true, "[bpf] bpf_prog_a");
+        add_bpf(&mut machine, 3 * SEC, BPF_X, 128, false, "[bpf] bpf_prog_b");
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 128, true, "[bpf] bpf_prog_b");
+
+        let at = BPF_X + 64;
+        let times = [SEC / 2, SEC + SEC / 2, 2 * SEC, 2 * SEC + SEC / 2, 3 * SEC + SEC / 2, 4 * SEC];
+
+        for time in times {
+            add_kernel_sample(&mut machine, 10, time, &[at]);
+        }
+
+        /* Other processes run the programs and static code */
+        add_kernel_sample(&mut machine, 20, SEC + SEC / 2, &[static_fn + 0x10, BPF_X + 0x80]);
+        add_kernel_sample(&mut machine, 20, 3 * SEC + SEC / 2, &[BPF_X + 128]);
+        add_kernel_sample(&mut machine, 20, 2 * SEC + SEC / 2, &[live + 8]);
+        add_kernel_sample(&mut machine, 20, SEC + SEC / 2, &[tail_fn + 0x10]);
+        add_kernel_sample(&mut machine, 30, SEC + SEC / 2, &[BPF_X - 1]);
+
+        /*
+         * Finalization view of kallsyms: neither program is present, so the
+         * preceding symbol's inferred extent runs over their addresses. A
+         * program loaded before recording is still live.
+         */
+        let mut kallsyms = KallsymsMock::new(vec![
+            (static_fn, static_fn + 0xff, "do_work"),
+            (tail_fn, live - 1, "tail_fn"),
+            (live, live + 0x7f, "[bpf] bpf_prog_live"),
+        ]);
+
+        finalize(&mut machine, &mut kallsyms);
+
+        let expected = [
+            None,
+            Some("[bpf] bpf_prog_a"),
+            None,
+            None,
+            Some("[bpf] bpf_prog_b"),
+            None,
+        ];
+
+        for (time, expected) in times.iter().zip(expected) {
+            assert_eq!(
+                expected.map(String::from),
+                resolve_kernel(&machine, 10, at, *time),
+                "time {}", time);
+        }
+
+        let mapping = machine.find_process(10).unwrap()
+            .find_mapping(at, Some(SEC + SEC / 2)).unwrap();
+        assert_eq!("[bpf]", machine.strings().from_id(mapping.filename_id()).unwrap());
+        let process = machine.find_process(10).unwrap();
+        assert_eq!(2, process.mapping_unloads().len());
+        for unload in process.mapping_unloads() {
+            assert!(process.mappings().iter().any(|mapping| {
+                mapping.id() == unload.id() &&
+                    mapping.start() == unload.start() &&
+                    mapping.end() == unload.end()
+            }));
+        }
+
+        /* Callstack frame in another process */
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 20, BPF_X + 0x80, SEC + SEC / 2));
+
+        /* Exclusive end of B, still inside A's old extent */
+        assert_eq!(None, resolve_kernel(&machine, 20, BPF_X + 128, 3 * SEC + SEC / 2));
+
+        /* Static and still-live symbols keep resolving from kallsyms */
+        assert_eq!(
+            Some("do_work".to_string()),
+            resolve_kernel(&machine, 20, static_fn + 0x10, SEC + SEC / 2));
+        assert_eq!(
+            Some("[bpf] bpf_prog_live".to_string()),
+            resolve_kernel(&machine, 20, live + 8, 2 * SEC + SEC / 2));
+        assert_eq!(
+            Some("tail_fn".to_string()),
+            resolve_kernel(&machine, 20, tail_fn + 0x10, SEC + SEC / 2));
+        assert_eq!(
+            Some("tail_fn".to_string()),
+            resolve_kernel(&machine, 30, BPF_X - 1, SEC + SEC / 2));
+    }
+
+    #[test]
+    fn kernel_mappings_bpf_emitted_only_when_sampled_live() {
+        let mut machine = kernel_test_machine();
+
+        add_bpf(&mut machine, SEC, BPF_X, 256, false, "[bpf] bpf_prog_a");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 256, true, "[bpf] bpf_prog_a");
+        add_bpf(&mut machine, 3 * SEC, BPF_X, 128, false, "[bpf] bpf_prog_b");
+        add_bpf(&mut machine, 4 * SEC, BPF_X, 128, true, "[bpf] bpf_prog_b");
+
+        let at = BPF_X + 64;
+
+        /* Runs A, then the gap, then B at the same address */
+        for time in [SEC + SEC / 2, 2 * SEC + SEC / 2, 3 * SEC + SEC / 2] {
+            add_kernel_sample(&mut machine, 10, time, &[at]);
+        }
+
+        /* Only runs B */
+        add_kernel_sample(&mut machine, 30, 3 * SEC + SEC / 2, &[at]);
+
+        /* Only runs in the gap after A */
+        add_kernel_sample(&mut machine, 40, 2 * SEC + SEC / 2, &[at]);
+
+        /* Only runs A, twice */
+        add_kernel_sample(&mut machine, 50, SEC + SEC / 4, &[at]);
+        add_kernel_sample(&mut machine, 50, SEC + SEC / 2, &[at]);
+
+        /* Runs A's tail, then B at an address A's extent also covers */
+        add_kernel_sample(&mut machine, 60, SEC + SEC / 2, &[BPF_X + 200]);
+        add_kernel_sample(&mut machine, 60, 3 * SEC + SEC / 2, &[BPF_X + 100]);
+
+        finalize(&mut machine, &mut KallsymsMock::new(Vec::new()));
+
+        let names = |pid: u32| -> Vec<String> {
+            let mut names: Vec<String> = machine.find_process(pid).unwrap()
+                .mappings()
+                .iter()
+                .flat_map(|mapping| mapping.symbols())
+                .map(|symbol| machine.strings().from_id(symbol.name_id()).unwrap().to_string())
+                .collect();
+
+            names.sort();
+            names
+        };
+
+        assert_eq!(vec!["[bpf] bpf_prog_a", "[bpf] bpf_prog_b"], names(10));
+        assert_eq!(vec!["[bpf] bpf_prog_b"], names(30));
+        assert!(names(40).is_empty());
+        assert_eq!(vec!["[bpf] bpf_prog_a"], names(50));
+
+        assert_eq!(
+            Some("[bpf] bpf_prog_b".to_string()),
+            resolve_kernel(&machine, 30, at, 3 * SEC + SEC / 2));
+        assert_eq!(None, resolve_kernel(&machine, 40, at, 2 * SEC + SEC / 2));
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 50, at, SEC + SEC / 4));
+
+        /*
+         * Process 10 ran the same address under different generations and
+         * process 60 ran B's code inside A's extent; only time can resolve
+         * those. A's tail in process 60 is unambiguous.
+         */
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 60, BPF_X + 200, SEC + SEC / 2));
+        assert_eq!(
+            Some("[bpf] bpf_prog_b".to_string()),
+            resolve_kernel(&machine, 60, BPF_X + 100, 3 * SEC + SEC / 2));
+        assert_eq!(2, machine.dynamic_kernel_symbols().unwrap().stats().time_ambiguous_addresses);
+    }
+
+    #[test]
+    fn kernel_mappings_bpf_loaded_before_recording() {
+        let mut machine = kernel_test_machine();
+
+        /* Loaded before recording (no register seen), unloaded at 2s */
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 256, true, "[bpf] bpf_prog_a");
+
+        add_kernel_sample(&mut machine, 10, SEC, &[BPF_X + 8]);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X + 8]);
+        add_kernel_sample(&mut machine, 10, 3 * SEC, &[BPF_X + 0x80]);
+
+        /* Program C reused the address after A, but its load was not seen */
+        let mut kallsyms = KallsymsMock::new(vec![
+            (BPF_X, BPF_X + 0x3f, "[bpf] bpf_prog_c"),
+        ]);
+
+        finalize(&mut machine, &mut kallsyms);
+
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 10, BPF_X + 8, SEC));
+        /* C's load was not observed, so it remains unknown after A unloads. */
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 8, 3 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, BPF_X + 0x80, 3 * SEC));
+    }
+
+    #[test]
+    fn kernel_mappings_bpf_replaced_at_same_time() {
+        let mut machine = kernel_test_machine();
+
+        add_bpf(&mut machine, SEC, BPF_X, 128, false, "[bpf] bpf_prog_a");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 128, true, "[bpf] bpf_prog_a");
+        add_bpf(&mut machine, 2 * SEC, BPF_X, 128, false, "[bpf] bpf_prog_b");
+
+        add_kernel_sample(&mut machine, 10, 2 * SEC - 1, &[BPF_X + 8]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X + 8]);
+
+        /* B is still loaded at finalization and in kallsyms */
+        let mut kallsyms = KallsymsMock::new(vec![
+            (BPF_X, BPF_X + 0x7f, "[bpf] bpf_prog_b"),
+        ]);
+
+        finalize(&mut machine, &mut kallsyms);
+
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 10, BPF_X + 8, 2 * SEC - 1));
+        assert_eq!(
+            Some("[bpf] bpf_prog_b".to_string()),
+            resolve_kernel(&machine, 10, BPF_X + 8, 2 * SEC));
+
+        /* B's live kallsyms entry is superseded by its generation */
+        let proc = machine.find_process(10).unwrap();
+        let vmlinux = proc.find_mapping(0xffffffff81000000, Some(0)).unwrap();
+        assert!(vmlinux.symbols().is_empty());
+    }
+
+    #[test]
+    fn bpf_lifecycle_records_require_opt_in() {
+        let mut default = RingBufSessionBuilder::new()
+            .with_exporter_events(&ExportSettings::default());
+        let kernel = default.take_kernel_events().unwrap();
+        assert!(kernel.ksymbol_only().is_none());
+
+        let mut opted_in = RingBufSessionBuilder::new()
+            .with_exporter_events(&ExportSettings::default().with_dynamic_kernel_symbols());
+        let kernel = opted_in.take_kernel_events().unwrap();
+        assert_eq!(ksymbol_records_supported(), kernel.ksymbol_only().is_some());
+    }
+
+    #[test]
+    fn kernel_mappings_bpf_snapshot_unloaded_after_recording() {
+        let mut machine = kernel_test_machine();
+
+        let tail_fn = BPF_X - 0x100;
+        let other = BPF_X + 0x1000;
+
+        /*
+         * Program A was loaded before recording and found by the snapshot.
+         * It unloaded after recording stopped, so no record was seen, and
+         * program Q reused its address before finalization.
+         */
+        add_loaded(&mut machine, 
+            SEC, BPF_X, 256, DynamicKernelSymbolKind::Bpf, "[bpf] bpf_prog_a");
+
+        /*
+         * Program B was also found by the snapshot, then unloaded during
+         * recording. Its unregister record arrived before the snapshot was
+         * added, and must not be duplicated or extended by it.
+         */
+        add_bpf(&mut machine, 3 * SEC, other, 64, true, "[bpf] bpf_prog_b");
+        add_loaded(&mut machine, 
+            SEC, other, 64, DynamicKernelSymbolKind::Bpf, "[bpf] bpf_prog_b");
+
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X + 8]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[BPF_X + 0x80]);
+        add_kernel_sample(&mut machine, 10, 2 * SEC, &[other + 8]);
+        add_kernel_sample(&mut machine, 10, 4 * SEC, &[other + 8]);
+
+        /*
+         * Finalization view: Q occupies part of A's old extent and the
+         * preceding symbol's inferred extent covers the rest.
+         */
+        let mut kallsyms = KallsymsMock::new(vec![
+            (tail_fn, BPF_X - 1, "tail_fn"),
+            (BPF_X, BPF_X + 0x3f, "[bpf] bpf_prog_q"),
+            (BPF_X + 0x40, other + 0x7ff, "after_q"),
+        ]);
+
+        finalize(&mut machine, &mut kallsyms);
+
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 10, BPF_X + 8, 2 * SEC));
+        assert_eq!(
+            Some("[bpf] bpf_prog_a".to_string()),
+            resolve_kernel(&machine, 10, BPF_X + 0x80, 2 * SEC));
+        assert_eq!(
+            Some("[bpf] bpf_prog_b".to_string()),
+            resolve_kernel(&machine, 10, other + 8, 2 * SEC));
+        assert_eq!(None, resolve_kernel(&machine, 10, other + 8, 4 * SEC));
+
+        let stats = machine.dynamic_kernel_symbols().unwrap().stats();
+        assert_eq!(1, stats.snapshot_symbols);
+        assert_eq!(2, machine.dynamic_kernel_symbols().unwrap().symbols().len());
     }
 
     #[test]

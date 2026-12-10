@@ -158,7 +158,8 @@ impl<'a> PerfData<'a> {
     fn read_u64(
         &self,
         offset: usize) -> Result<u64, TryFromSliceError> {
-        let slice = self.raw_data[offset .. offset + 8].try_into()?;
+        let slice = self.raw_data.get(offset..).and_then(|s| s.get(..8))
+            .unwrap_or_default().try_into()?;
 
         Ok(u64::from_ne_bytes(slice))
     }
@@ -166,7 +167,8 @@ impl<'a> PerfData<'a> {
     fn read_u32(
         &self,
         offset: usize) -> Result<u32, TryFromSliceError> {
-        let slice = self.raw_data[offset .. offset + 4].try_into()?;
+        let slice = self.raw_data.get(offset..).and_then(|s| s.get(..4))
+            .unwrap_or_default().try_into()?;
 
         Ok(u32::from_ne_bytes(slice))
     }
@@ -174,7 +176,8 @@ impl<'a> PerfData<'a> {
     fn read_u16(
         &self,
         offset: usize) -> Result<u16, TryFromSliceError> {
-        let slice = self.raw_data[offset .. offset + 2].try_into()?;
+        let slice = self.raw_data.get(offset..).and_then(|s| s.get(..2))
+            .unwrap_or_default().try_into()?;
 
         Ok(u16::from_ne_bytes(slice))
     }
@@ -210,6 +213,17 @@ pub trait PerfDataSource {
     fn create_bpf_files(
         &mut self,
         event: Option<&Event>) -> IOResult<Vec<PerfDataFile>>;
+
+    /// Release optional descriptors after fd exhaustion, before recording starts.
+    /// Returns true only if descriptors were released.
+    #[doc(hidden)]
+    fn reclaim_optional_fds(&mut self) -> bool { false }
+
+    #[doc(hidden)]
+    fn has_system_wide_ksymbols(&self) -> bool { false }
+
+    #[doc(hidden)]
+    fn ksymbol_capture_start_time(&self) -> Option<u64> { None }
 
     fn add_event(
         &mut self,
@@ -256,6 +270,10 @@ pub trait PerfDataSource {
     /// Returns None if no in-process ring buffer is available.
     fn take_in_process_writer(
         &mut self) -> Option<rb::InProcessRingBufWriter> { None }
+
+    /// Transfer the startup environment-capture descriptor reservation.
+    #[doc(hidden)]
+    fn take_environment_fds(&mut self) -> Vec<File> { Vec::new() }
 }
 
 /// Opaque per-CPU drain handle returned by
@@ -362,6 +380,8 @@ pub struct PerfSession {
     exit_event: Event,
     fork_event: Event,
     mmap_event: Event,
+    ksymbol_event: Event,
+    malformed_ksymbol_event: Event,
     lost_samples_event: Event,
     cswitch_event: Event,
     soft_page_fault_event: Event,
@@ -392,10 +412,7 @@ impl Drop for PerfSession {
 }
 
 impl PerfSession {
-    pub fn new(
-        source: Box<dyn PerfDataSource>) -> Self {
-        debug!("PerfSession::new: creating new PerfSession");
-
+    pub(crate) fn increase_nofile_limit() {
         /* Increase rlimit for open files */
         unsafe {
             let mut limit = libc::rlimit {
@@ -409,20 +426,25 @@ impl PerfSession {
                 let result = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
                 if result == 0 {
                     debug!(
-                        "PerfSession::new: increased rlimit NOFILE from {} to {}",
+                        "PerfSession::increase_nofile_limit: increased rlimit NOFILE from {} to {}",
                         old_cur, limit.rlim_max
                     );
-                } else {
-                    if enabled!(Level::WARN) {
-                        let error = std::io::Error::last_os_error();
-                        warn!(
-                            "PerfSession::new: setrlimit failed, attempted to increase from {} to {}, error={}",
-                            old_cur, limit.rlim_max, error
-                        );
-                    }
+                } else if enabled!(Level::WARN) {
+                    let error = std::io::Error::last_os_error();
+                    warn!(
+                        "PerfSession::increase_nofile_limit: setrlimit failed, attempted to increase from {} to {}, error={}",
+                        old_cur, limit.rlim_max, error
+                    );
                 }
             }
         }
+    }
+
+    pub fn new(
+        source: Box<dyn PerfDataSource>) -> Self {
+        debug!("PerfSession::new: creating new PerfSession");
+
+        Self::increase_nofile_limit();
 
         let session = Self {
             source,
@@ -467,6 +489,8 @@ impl PerfSession {
             exit_event: events::exit(),
             fork_event: events::fork(),
             mmap_event: events::mmap(),
+            ksymbol_event: events::ksymbol(),
+            malformed_ksymbol_event: Event::new(0, "__malformed_ksymbol".into()),
             lost_samples_event: events::lost_samples(),
             cswitch_event: events::cswitch(),
             drop_event: Event::new(0, "__session_drop".into()),
@@ -530,6 +554,14 @@ impl PerfSession {
 
     pub fn mmap_event(&mut self) -> &mut Event {
         &mut self.mmap_event
+    }
+
+    pub fn ksymbol_event(&mut self) -> &mut Event {
+        &mut self.ksymbol_event
+    }
+
+    pub(crate) fn malformed_ksymbol_event(&mut self) -> &mut Event {
+        &mut self.malformed_ksymbol_event
     }
 
     pub fn lost_samples_event(&mut self) -> &mut Event {
@@ -667,13 +699,33 @@ impl PerfSession {
         self.source.create_bpf_files(event)
     }
 
+    pub(crate) fn has_system_wide_ksymbols(&self) -> bool {
+        self.source.has_system_wide_ksymbols()
+    }
+
+    pub(crate) fn ksymbol_capture_start_time(&self) -> Option<u64> {
+        self.source.ksymbol_capture_start_time()
+    }
+
+    fn open_bpf_map_with_retry(
+        source: &mut dyn PerfDataSource,
+        mut open: impl FnMut() -> IOResult<i32>) -> IOResult<i32> {
+        match open() {
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+                && source.reclaim_optional_fds() => open(),
+            result => result,
+        }
+    }
+
     pub fn attach_to_bpf_map_path(
         &mut self,
         path: &str,
         event: Event) -> IOResult<()> {
         let path = std::ffi::CString::new(path)?;
 
-        let fd = bpf::bpf_get_map_fd_by_path(&path)?;
+        let fd = Self::open_bpf_map_with_retry(
+            self.source.as_mut(),
+            || bpf::bpf_get_map_fd_by_path(&path))?;
 
         self.attach_to_bpf_map_fd(fd, event)
     }
@@ -682,7 +734,9 @@ impl PerfSession {
         &mut self,
         id: u32,
         event: Event) -> IOResult<()> {
-        let fd = bpf::bpf_get_map_fd(id)?;
+        let fd = Self::open_bpf_map_with_retry(
+            self.source.as_mut(),
+            || bpf::bpf_get_map_fd(id))?;
 
         self.attach_to_bpf_map_fd(fd, event)
     }
@@ -704,6 +758,7 @@ impl PerfSession {
                     "attach_to_bpf_map_fd failed: cannot create BPF files for event_name={}, fd={}, error={}",
                     event.name(), fd, err
                 );
+
                 unsafe {
                     libc::close(fd);
                 }
@@ -711,7 +766,6 @@ impl PerfSession {
                 return Err(err);
             }
         };
-
         let event = Writable::new(event);
 
         for (i, perf_file) in bpf_files.iter().enumerate() {
@@ -738,6 +792,7 @@ impl PerfSession {
                         "attach_to_bpf_map_fd: bpf_set_map_element failed, index={}, fd={}, error={}",
                         i, fd, err
                     );
+
                     unsafe {
                         libc::close(fd);
                     }
@@ -845,9 +900,12 @@ impl PerfSession {
          * drains it; no cross-CPU merge or re-priming loop is needed. The
          * context carries the resolved reader slot so each read avoids
          * re-looking-up the CPU. */
-        while self.parse_perf_data(None, Some(&ctx))? { }
-
+        let result = (|| {
+            while self.parse_perf_data(None, Some(&ctx))? { }
+            Ok::<(), TryFromSliceError>(())
+        })();
         self.source.end_reading_cpu(&ctx);
+        result?;
 
         info!("parse_for_cpu completed: cpu={}", cpu);
 
@@ -885,6 +943,22 @@ impl PerfSession {
 
         let perf_data = perf_data.unwrap();
         let header = abi::Header::from_slice(perf_data.raw_data)?;
+        let ksymbol_body_end = if header.entry_type == abi::PERF_RECORD_KSYMBOL {
+            let trailer_size = perf_data.non_sampled_id_offsets().map_or(0, |offsets| offsets.size);
+            let end = (header.size as usize).checked_sub(trailer_size)
+                .filter(|_| header.size as usize <= perf_data.raw_data.len());
+            let body = end.and_then(|end| perf_data.raw_data.get(abi::Header::data_offset()..end));
+            if !body.is_some_and(|body| body.len() > 16 && body[16..].contains(&0)) {
+                warn!("Ignoring malformed KSYMBOL record: invalid body or sample trailer");
+                self.malformed_ksymbol_event.process(EMPTY, EMPTY, &mut self.errors);
+                self.log_errors(&self.malformed_ksymbol_event);
+                self.errors.clear();
+                return Ok(true);
+            }
+            end
+        } else {
+            None
+        };
 
         trace!(
             "parse_perf_data: processing record, entry_type={}, size={}",
@@ -1286,6 +1360,17 @@ impl PerfSession {
                 self.log_errors(&self.mmap_event);
             },
 
+            abi::PERF_RECORD_KSYMBOL => {
+                let offset = abi::Header::data_offset();
+
+                self.ksymbol_event.process(
+                    perf_data.raw_data,
+                    &perf_data.raw_data[offset..ksymbol_body_end.unwrap()],
+                    &mut self.errors);
+
+                self.log_errors(&self.ksymbol_event);
+            },
+
             abi::PERF_RECORD_LOST_SAMPLES => {
                 let offset = abi::Header::data_offset();
 
@@ -1328,16 +1413,20 @@ impl PerfSession {
 
             self.source.begin_reading();
 
-            while self.parse_perf_data(None, None)? {
-                /* Ensure we cannot read forever without a should_stop call */
-                if i >= 100 {
-                    break;
-                }
+            let result = (|| {
+                while self.parse_perf_data(None, None)? {
+                    /* Ensure we cannot read forever without a should_stop call */
+                    if i >= 100 {
+                        break;
+                    }
 
-                i += 1;
-            }
+                    i += 1;
+                }
+                Ok::<(), TryFromSliceError>(())
+            })();
 
             self.source.end_reading();
+            result?;
 
             if should_stop() || !self.source.more() {
                 break;
@@ -1355,7 +1444,13 @@ impl PerfSession {
     /// If no in-process writer is available the spawned thread is a no-op.
     pub fn spawn_capture_environment(
         &mut self) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(self.capture_environment_job())
+    }
+
+    pub(crate) fn capture_environment_job(
+        &mut self) -> impl FnOnce() + Send + 'static {
         let writer = self.source.take_in_process_writer();
+        let environment_fds = self.source.take_environment_fds();
 
         let mut pid_lookup = None;
 
@@ -1372,7 +1467,9 @@ impl PerfSession {
 
         let captures_all = self.capture_env_options.all_mmaps();
 
-        std::thread::spawn(move || {
+        move || {
+            // Release in the worker, immediately before it opens /proc.
+            drop(environment_fds);
             if let Some(mut writer) = writer {
                 debug!("capture_environment thread: starting");
                 Self::write_environment_comms(&pid_lookup, &mut writer);
@@ -1380,7 +1477,7 @@ impl PerfSession {
                 writer.flush();
                 info!("capture_environment thread: completed");
             }
-        })
+        }
     }
 
     /// Write COMM records for all matching processes into the ring buffer.
@@ -1523,6 +1620,7 @@ impl PerfSession {
 mod tests {
     use super::*;
 
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1533,6 +1631,10 @@ mod tests {
         attr: Rc<perf_event_attr>,
         index: usize,
         cpu: u32,
+        environment_fds: Vec<File>,
+        committed_index: usize,
+        rewind_on_begin: bool,
+        ended_reads: Rc<Cell<usize>>,
     }
 
     impl MockData {
@@ -1550,6 +1652,10 @@ mod tests {
                 attr: Rc::new(attr),
                 index: 0,
                 cpu: 0,
+                environment_fds: Vec::new(),
+                committed_index: 0,
+                rewind_on_begin: false,
+                ended_reads: Rc::new(Cell::new(0)),
             }
         }
 
@@ -1573,6 +1679,10 @@ mod tests {
     }
 
     impl PerfDataSource for MockData {
+        fn take_environment_fds(&mut self) -> Vec<File> {
+            std::mem::take(&mut self.environment_fds)
+        }
+
         fn enable(&mut self) -> IOResult<()> { Ok(()) }
 
         fn disable(&mut self) -> IOResult<()> { Ok(()) }
@@ -1589,7 +1699,11 @@ mod tests {
             &mut self,
             _event: &Event) -> IOResult<()> { Ok(()) }
 
-        fn begin_reading(&mut self) { }
+        fn begin_reading(&mut self) {
+            if self.rewind_on_begin {
+                self.index = self.committed_index;
+            }
+        }
 
         fn read(
             &mut self,
@@ -1614,7 +1728,10 @@ mod tests {
             })
         }
 
-        fn end_reading(&mut self) { }
+        fn end_reading(&mut self) {
+            self.committed_index = self.index;
+            self.ended_reads.set(self.ended_reads.get() + 1);
+        }
 
         fn more(&self) -> bool {
             self.index < self.entries.len()
@@ -1627,6 +1744,7 @@ mod tests {
             &mut self,
             cpu: u32) -> Option<CpuReadContext> {
             if cpu == self.cpu {
+                self.begin_reading();
                 Some(CpuReadContext::new(cpu, 0))
             } else {
                 None
@@ -1645,7 +1763,56 @@ mod tests {
 
         fn end_reading_cpu(
             &mut self,
-            _ctx: &CpuReadContext) { }
+            _ctx: &CpuReadContext) {
+            self.end_reading();
+        }
+    }
+
+    #[test]
+    fn parse_error_finishes_read_cycle_for_global_and_cpu_reads() {
+        for per_cpu in [false, true] {
+            let mut mock = MockData::new(abi::PERF_SAMPLE_RAW, 0);
+            mock.rewind_on_begin = true;
+            let ended = mock.ended_reads.clone();
+            let mut bad = Vec::new();
+            abi::Header::write(abi::PERF_RECORD_SAMPLE, 0, &[0; 2], &mut bad);
+            bad.truncate(10);
+            mock.push(&bad);
+            let mut next = Vec::new();
+            abi::Header::write(u32::MAX, 0, &[], &mut next);
+            mock.push(&next);
+            let mut session = PerfSession::new(Box::new(mock));
+
+            if per_cpu {
+                assert!(matches!(session.parse_for_cpu(0), Err(ParseForCpuError::Parse(_))));
+                assert_eq!(1, ended.get());
+                session.parse_for_cpu(0).unwrap();
+            } else {
+                assert!(session.parse_all().is_err());
+                assert_eq!(1, ended.get());
+                session.parse_all().unwrap();
+            }
+            assert_eq!(2, ended.get());
+        }
+    }
+
+    #[test]
+    fn dropping_prepared_environment_job_releases_reservation() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (reservation, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut mock = MockData::new(0, 0);
+        mock.environment_fds.push(unsafe { File::from_raw_fd(reservation.into_raw_fd()) });
+        let mut session = PerfSession::new(Box::new(mock));
+        let job = session.capture_environment_job();
+        assert_eq!(
+            std::io::ErrorKind::WouldBlock,
+            peer.read(&mut [0]).unwrap_err().kind());
+        drop(job);
+        assert_eq!(0, peer.read(&mut [0]).unwrap());
     }
 
     #[test]
@@ -1693,6 +1860,171 @@ mod tests {
         });
 
         session.add_event(e).unwrap();
+    }
+
+    fn ksymbol_record(
+        time: u64,
+        addr: u64,
+        len: u32,
+        ksym_type: u16,
+        flags: u16,
+        name: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let mut record = Vec::new();
+
+        payload.extend_from_slice(&addr.to_ne_bytes());
+        payload.extend_from_slice(&len.to_ne_bytes());
+        payload.extend_from_slice(&ksym_type.to_ne_bytes());
+        payload.extend_from_slice(&flags.to_ne_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+
+        while payload.len() % 8 != 0 {
+            payload.push(0);
+        }
+
+        /* sample_id: pid, tid, time, id */
+        payload.extend_from_slice(&1234u32.to_ne_bytes());
+        payload.extend_from_slice(&1235u32.to_ne_bytes());
+        payload.extend_from_slice(&time.to_ne_bytes());
+        payload.extend_from_slice(&7u64.to_ne_bytes());
+
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+
+        record
+    }
+
+    #[test]
+    fn ksymbol_records_parse() {
+        let mut mock = MockData::new(
+            abi::PERF_SAMPLE_TID | abi::PERF_SAMPLE_TIME | abi::PERF_SAMPLE_ID,
+            0);
+
+        let mut attr = perf_event_attr::default();
+        attr.sample_type = mock.attr.sample_type;
+        attr.flags = abi::FLAG_SAMPLE_ID_ALL;
+        mock.attr = Rc::new(attr);
+
+        mock.push(&ksymbol_record(
+            100,
+            0xffffffffc0001000,
+            256,
+            abi::PERF_RECORD_KSYMBOL_TYPE_BPF,
+            0,
+            "bpf_prog_0123456789abcdef_short"));
+
+        mock.push(&ksymbol_record(
+            200,
+            0xffffffffc0001000,
+            256,
+            abi::PERF_RECORD_KSYMBOL_TYPE_BPF,
+            abi::PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER,
+            "bpf_prog_0123456789abcdef_short"));
+
+        mock.push(&ksymbol_record(
+            300,
+            0xffffffffc0002000,
+            64,
+            abi::PERF_RECORD_KSYMBOL_TYPE_OOL,
+            0,
+            "bpf_trampoline_6442491234"));
+
+        let mut session = PerfSession::new(Box::new(mock));
+        let time_field = session.time_data_ref();
+        let pid_field = session.pid_field_ref();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let event = session.ksymbol_event();
+        let fmt = event.format();
+        let addr = fmt.get_field_ref_unchecked("addr");
+        let len = fmt.get_field_ref_unchecked("len");
+        let ksym_type = fmt.get_field_ref_unchecked("ksym_type");
+        let flags = fmt.get_field_ref_unchecked("flags");
+        let name = fmt.get_field_ref_unchecked("name[]");
+
+        event.add_callback(move |data| {
+            let fmt = data.format();
+            let full_data = data.full_data();
+            let data = data.event_data();
+
+            seen_cb.borrow_mut().push((
+                time_field.get_u64(full_data)?,
+                pid_field.get_u32(full_data)?,
+                fmt.get_u64(addr, data)?,
+                fmt.get_u32(len, data)?,
+                fmt.get_u16(ksym_type, data)?,
+                fmt.get_u16(flags, data)?,
+                fmt.get_str(name, data)?.to_string()));
+
+            Ok(())
+        });
+
+        session.parse_all().unwrap();
+
+        let seen = seen.borrow();
+
+        assert_eq!(3, seen.len());
+        assert_eq!(
+            (100, 1234, 0xffffffffc0001000, 256, 1, 0,
+             "bpf_prog_0123456789abcdef_short".to_string()),
+            seen[0]);
+        assert_eq!(200, seen[1].0);
+        assert_eq!(abi::PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, seen[1].5);
+        assert_eq!(
+            (300, 1234, 0xffffffffc0002000, 64, 2, 0,
+             "bpf_trampoline_6442491234".to_string()),
+            seen[2]);
+    }
+
+    #[test]
+    fn malformed_ksymbol_records_do_not_read_the_sample_trailer() {
+        let mut mock = MockData::new(
+            abi::PERF_SAMPLE_TID | abi::PERF_SAMPLE_TIME | abi::PERF_SAMPLE_ID, 0);
+        let mut attr = perf_event_attr::default();
+        attr.sample_type = mock.attr.sample_type;
+        attr.flags = abi::FLAG_SAMPLE_ID_ALL;
+        mock.attr = Rc::new(attr);
+
+        for body in [vec![0; 8], [vec![0; 16], vec![b'x'; 8]].concat()] {
+            let mut payload = body;
+            payload.extend_from_slice(&[0; 24]);
+            let mut record = Vec::new();
+            abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &payload, &mut record);
+            mock.push(&record);
+        }
+        let mut short_record = Vec::new();
+        abi::Header::write(abi::PERF_RECORD_KSYMBOL, 0, &[0; 4], &mut short_record);
+        mock.push(&short_record);
+        let mut truncated = ksymbol_record(90, 1, 64, abi::PERF_RECORD_KSYMBOL_TYPE_BPF, 0, "valid");
+        let declared_size = u16::from_ne_bytes(truncated[6..8].try_into().unwrap()) + 8;
+        truncated[6..8].copy_from_slice(&declared_size.to_ne_bytes());
+        mock.push(&truncated);
+        mock.push(&ksymbol_record(100, 1, 64, abi::PERF_RECORD_KSYMBOL_TYPE_BPF, 0, "valid"));
+
+        let mut session = PerfSession::new(Box::new(mock));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let malformed = Rc::new(RefCell::new(0));
+        let malformed_cb = malformed.clone();
+        session.malformed_ksymbol_event().add_callback(move |_| {
+            *malformed_cb.borrow_mut() += 1;
+            Err(anyhow::anyhow!("malformed callback"))
+        });
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let errors_cb = errors.clone();
+        session.set_event_error_callback(move |event, _| {
+            errors_cb.borrow_mut().push(event.name().to_owned());
+        });
+        let event = session.ksymbol_event();
+        let name = event.format().get_field_ref_unchecked("name[]");
+        event.add_callback(move |data| {
+            seen_cb.borrow_mut().push(data.format().get_str(name, data.event_data())?.to_string());
+            Ok(())
+        });
+        session.parse_all().unwrap();
+        assert_eq!(4, *malformed.borrow());
+        assert_eq!(vec!["__malformed_ksymbol"; 4], *errors.borrow());
+        assert_eq!(&["valid"], seen.borrow().as_slice());
     }
 
     #[test]

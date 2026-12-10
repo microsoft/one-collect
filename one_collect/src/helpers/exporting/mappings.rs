@@ -2,6 +2,10 @@
 // Licensed under the MIT license.
 
 use std::cmp::Ordering;
+use std::cmp::Reverse;
+use std::cell::OnceCell;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 use tracing::{info, trace};
 
@@ -10,7 +14,6 @@ use crate::ruwind::{CodeSection, ModuleKey, UnwindType};
 use super::*;
 use super::lookup::*;
 
-#[derive(Clone)]
 pub struct ExportMapping {
     time: u64,
     filename_id: usize,
@@ -23,6 +26,29 @@ pub struct ExportMapping {
     unwind_type: UnwindType,
     node: Option<ExportDevNode>,
     symbols: Vec<ExportSymbol>,
+    #[cfg(target_os = "linux")]
+    pub(crate) projected_kernel: Option<Arc<()>>,
+}
+
+impl Clone for ExportMapping {
+    fn clone(&self) -> Self {
+        Self {
+            time: self.time,
+            filename_id: self.filename_id,
+            start: self.start,
+            end: self.end,
+            file_offset: self.file_offset,
+            va_offset: self.va_offset,
+            anon: self.anon,
+            id: self.id,
+            unwind_type: self.unwind_type,
+            node: self.node,
+            symbols: self.symbols.clone(),
+            #[cfg(target_os = "linux")]
+            // Copies inserted by callers are not owned by the kernel projection.
+            projected_kernel: None,
+        }
+    }
 }
 
 impl Ord for ExportMapping {
@@ -104,6 +130,8 @@ impl ExportMapping {
             unwind_type,
             node: None,
             symbols: Vec::new(),
+            #[cfg(target_os = "linux")]
+            projected_kernel: None,
         }
     }
 
@@ -284,6 +312,7 @@ impl ExportMapping {
 
 pub struct ExportMappingLookup {
     lookup: Writable<AddressLookup>,
+    timed_lookup: OnceCell<Option<TimedAddressLookup>>,
     mappings: Vec<ExportMapping>,
     min_lookup: usize,
 }
@@ -292,6 +321,7 @@ impl Default for ExportMappingLookup {
     fn default() -> Self {
         Self {
             lookup: Writable::new(AddressLookup::default()),
+            timed_lookup: OnceCell::new(),
             mappings: Vec::new(),
             min_lookup: 16,
         }
@@ -302,6 +332,7 @@ impl Clone for ExportMappingLookup {
     fn clone(&self) -> Self {
         Self {
             lookup: Writable::new(AddressLookup::default()),
+            timed_lookup: OnceCell::new(),
             mappings: self.mappings.clone(),
             min_lookup: self.min_lookup,
         }
@@ -318,12 +349,23 @@ impl ExportMappingLookup {
     pub fn mappings_mut(&mut self) -> &mut Vec<ExportMapping> {
         /* Mutations must clear lookup */
         self.lookup.borrow_mut().clear();
+        self.invalidate_timed_lookup();
 
         &mut self.mappings
     }
 
+    pub(crate) fn add_symbol(&mut self, index: usize, symbol: ExportSymbol) {
+        self.mappings[index].add_symbol(symbol);
+    }
+
+    pub(crate) fn invalidate_timed_lookup(&mut self) {
+        self.timed_lookup = OnceCell::new();
+    }
+
     pub fn sort_mappings_by_time(&mut self) {
-        self.mappings_mut().sort_by(|a, b| a.time.cmp(&b.time));
+        self.mappings_mut().sort_by_key(|mapping| {
+            (mapping.time(), Reverse(mapping.end().saturating_sub(mapping.start())), mapping.id())
+        });
     }
 
     pub fn mappings(&self) -> &Vec<ExportMapping> { &self.mappings }
@@ -340,27 +382,113 @@ impl ExportMappingLookup {
                     index,
                     true));
 
-            items.push(
-                AddressLookupItem::new(
-                    mapping.end(),
-                    index,
-                    false));
+            /* Mapping ends are inclusive, so stop covering after end */
+            if let Some(end) = mapping.end().checked_add(1) {
+                items.push(
+                    AddressLookupItem::new(
+                        end,
+                        index,
+                        false));
+            }
         }
 
         self.lookup.borrow_mut().update(&mut items);
+    }
+
+    /*
+     * Picks between two mappings that both contain an address at a time.
+     * The most recently loaded mapping wins. When both were loaded at the
+     * same time, the narrower one is more specific (e.g. dynamic kernel code
+     * vs. the whole kernel image) and wins; if they are the same size, the
+     * mapping with the higher ID wins. Exact ties use the first vector entry.
+     */
+    fn is_better(
+        candidate: &ExportMapping,
+        existing: &ExportMapping) -> bool {
+        if candidate.time() != existing.time() {
+            return candidate.time() > existing.time();
+        }
+
+        let candidate_size = candidate.end() - candidate.start();
+        let existing_size = existing.end() - existing.start();
+
+        if candidate_size != existing_size {
+            return candidate_size < existing_size;
+        }
+
+        candidate.id() > existing.id()
+    }
+
+    fn is_better_index(&self, candidate: usize, existing: usize) -> bool {
+        let candidate_map = &self.mappings[candidate];
+        let existing_map = &self.mappings[existing];
+        Self::is_better(candidate_map, existing_map) ||
+            (candidate < existing && !Self::is_better(existing_map, candidate_map))
     }
 
     pub fn find_index(
         &self,
         address: u64,
         time: Option<u64>) -> Option<usize> {
+        self.find_index_where(address, time, |_| true)
+    }
+
+    pub(crate) fn find_index_where_timed(
+        &self,
+        address: u64,
+        time: u64,
+        mut full_unload: impl FnMut(&ExportMapping) -> Option<u64>,
+        mut include: impl FnMut(&ExportMapping) -> bool) -> Option<usize> {
+        let lookup = self.timed_lookup.get_or_init(|| {
+            /* Avoid allocating intervals unless a timed tree will be used */
+            let unloaded = self.mappings.iter()
+                .filter(|mapping| full_unload(mapping).is_some())
+                .take(self.min_lookup)
+                .count();
+            if unloaded < self.min_lookup {
+                return None;
+            }
+            let intervals = self.mappings.iter().enumerate().map(|(index, mapping)| {
+                TimedAddressInterval {
+                    start: mapping.start(),
+                    end: mapping.end(),
+                    load: mapping.time(),
+                    unload: full_unload(mapping),
+                    index,
+                }
+            }).collect();
+            Some(TimedAddressLookup::new(intervals))
+        });
+        let Some(lookup) = lookup else {
+            return self.find_index_where(address, Some(time), include);
+        };
+        let mut best: Option<usize> = None;
+        lookup.visit(address, time, |index| {
+            let candidate = &self.mappings[index];
+            if include(candidate) {
+                match best {
+                    None => best = Some(index),
+                    Some(old) if self.is_better_index(index, old) => {
+                        best = Some(index);
+                    },
+                    _ => {},
+                }
+            }
+        });
+        best
+    }
+
+    pub fn find_index_where(
+        &self,
+        address: u64,
+        time: Option<u64>,
+        mut include: impl FnMut(&ExportMapping) -> bool) -> Option<usize> {
         let time = match time {
             Some(time) => { time },
             None => { u64::MAX },
         };
 
-        let mut best: Option<&ExportMapping> = None;
-        let mut best_index: usize = 0;
+        let mut best: Option<usize> = None;
 
         if self.mappings.len() >= self.min_lookup {
             /* Many items, ensure a lookup and use it */
@@ -369,48 +497,28 @@ impl ExportMappingLookup {
                 self.build_lookup();
             }
 
-            for index in self.lookup.borrow_mut().find(address) {
-                let map = &self.mappings[*index as usize];
+            self.lookup.borrow().visit(address, |index| {
+                let map = &self.mappings[index as usize];
 
-                if map.contains_ip(address) && map.time() <= time {
-                    match best {
-                        Some(existing) => {
-                            if map.time() > existing.time() {
-                                best = Some(map);
-                                best_index = *index as usize;
-                            }
-                        },
-                        None => {
-                            best = Some(map);
-                            best_index = *index as usize;
-                        },
+                if map.contains_ip(address) && map.time() <= time && include(map) {
+                    let index = index as usize;
+                    if best.map_or(true, |existing| self.is_better_index(index, existing)) {
+                        best = Some(index);
                     }
                 }
-            }
+            });
         } else {
             /* Minimal items, no lookup, scan range */
             for (index, map) in self.mappings.iter().enumerate() {
-                if map.contains_ip(address) && map.time() <= time {
-                    match best {
-                        Some(existing) => {
-                            if map.time() > existing.time() {
-                                best = Some(map);
-                                best_index = index;
-                            }
-                        },
-                        None => {
-                            best = Some(map);
-                            best_index = index;
-                        },
+                if map.contains_ip(address) && map.time() <= time && include(map) {
+                    if best.map_or(true, |existing| self.is_better_index(index, existing)) {
+                        best = Some(index);
                     }
                 }
             }
         }
 
-        match best {
-            Some(_) => { Some(best_index) },
-            None => { None },
-        }
+        best
     }
 
     pub fn find(
@@ -434,6 +542,34 @@ mod tests {
         end: u64,
         id: usize) -> ExportMapping {
         ExportMapping::new(time, 0, start, end, 0, false, id, UnwindType::Prolog)
+    }
+
+    #[test]
+    fn filtered_lookup_allows_nested_lookup() {
+        for count in [15, 16] {
+            let mut mappings = ExportMappingLookup::default();
+            for index in 0..count {
+                mappings.mappings_mut().push(new_map(0, index * 10, index * 10 + 9, index as usize));
+            }
+            let found = mappings.find_index_where(5, Some(0), |_| {
+                mappings.find(15, Some(0)).is_some()
+            });
+            assert_eq!(Some(0), found, "{count} mappings");
+        }
+    }
+
+    #[test]
+    fn adding_symbol_preserves_timed_mapping_index() {
+        let mut mappings = ExportMappingLookup::default();
+        for id in 0..16 {
+            mappings.mappings_mut().push(new_map(id as u64, 0, 99, id));
+        }
+        assert_eq!(Some(15), mappings.find_index_where_timed(10, 20, |_| Some(30), |_| true));
+        let cached = mappings.timed_lookup.get().unwrap().as_ref().unwrap() as *const _;
+        mappings.add_symbol(15, ExportSymbol::new(42, 10, 19));
+        assert_eq!(Some(15), mappings.find_index_where_timed(10, 20, |_| Some(30), |_| true));
+        assert_eq!(cached, mappings.timed_lookup.get().unwrap().as_ref().unwrap() as *const _);
+        assert_eq!(42, mappings.mappings()[15].symbols()[0].name_id());
     }
 
     // Mock implementation of ExportSymbolReader for testing
@@ -651,6 +787,74 @@ mod tests {
         assert!(names.contains(&"shared_func"));
         assert!(names.contains(&"only_in_a"));
         assert!(names.contains(&"only_in_b"));
+    }
+
+    #[test]
+    fn lookup_inclusive_end_inside_wider_mapping() {
+        let mut lookup = ExportMappingLookup::default();
+
+        /* Narrow mapping nested in a wider one, e.g. BPF code in vmlinux */
+        lookup.mappings_mut().push(new_map(0, 0, 4095, 1));
+        lookup.mappings_mut().push(new_map(10, 1024, 2047, 2));
+
+        for min_size in [usize::MAX, 0] {
+            lookup.set_lookup_min_size(min_size);
+            assert_eq!(2, lookup.find(1024, Some(10)).unwrap().id());
+            assert_eq!(2, lookup.find(2047, Some(10)).unwrap().id());
+            assert_eq!(1, lookup.find(2048, Some(10)).unwrap().id());
+            assert_eq!(1, lookup.find(2047, Some(9)).unwrap().id());
+        }
+    }
+
+    #[test]
+    fn lookup_preserves_mapping_at_max_address() {
+        let mut lookup = ExportMappingLookup::default();
+        lookup.mappings_mut().push(new_map(0, 0, u64::MAX, 1));
+        lookup.mappings_mut().push(new_map(0, 1, u64::MAX - 1, 2));
+        for min_size in [usize::MAX, 0] {
+            lookup.set_lookup_min_size(min_size);
+            assert_eq!(2, lookup.find(u64::MAX - 1, None).unwrap().id());
+            assert_eq!(1, lookup.find(u64::MAX, None).unwrap().id());
+        }
+    }
+
+    #[test]
+    fn indexed_lookup_selects_reused_ranges_by_time_and_filter() {
+        let mut lookup = ExportMappingLookup::default();
+        for id in 1..=32 {
+            lookup.mappings_mut().push(new_map(id as u64 * 10, 100, 199, id));
+        }
+        lookup.mappings_mut().push(new_map(0, 200, u64::MAX, 33));
+
+        assert_eq!(None, lookup.find_index(99, Some(100)));
+        assert_eq!(10, lookup.find(100, Some(100)).unwrap().id());
+        assert_eq!(10, lookup.find(199, Some(109)).unwrap().id());
+        let index = lookup.find_index_where(100, Some(100), |map| map.id() != 10).unwrap();
+        assert_eq!(9, lookup.mappings()[index].id());
+        assert_eq!(33, lookup.find(200, Some(100)).unwrap().id());
+        assert_eq!(33, lookup.find(u64::MAX, Some(100)).unwrap().id());
+    }
+
+    #[test]
+    fn exact_ties_select_first_mapping_in_all_lookup_modes() {
+        let mut lookup = ExportMappingLookup::default();
+        lookup.mappings_mut().push(new_map(10, 100, 199, 1));
+        lookup.mappings_mut().push(new_map(10, 90, 189, 1));
+
+        for min_size in [usize::MAX, 0] {
+            lookup.set_lookup_min_size(min_size);
+            lookup.invalidate_timed_lookup();
+            for time in [None, Some(10)] {
+                assert_eq!(Some(0), lookup.find_index(100, time));
+                assert_eq!(Some(1), lookup.find_index_where(100, time, |map| map.start() == 90));
+            }
+            assert_eq!(Some(0), lookup.find_index_where_timed(100, 10, |_| Some(20), |_| true));
+            assert_eq!(Some(1), lookup.find_index_where_timed(100, 10, |_| Some(20), |map| map.start() == 90));
+        }
+
+        lookup.invalidate_timed_lookup();
+        assert_eq!(Some(1), lookup.find_index_where_timed(
+            100, 20, |map| Some(if map.start() == 100 { 20 } else { 30 }), |_| true));
     }
 
     #[test]

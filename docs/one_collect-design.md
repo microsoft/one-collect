@@ -264,6 +264,39 @@ let mut exporter = exporter.borrow_mut();
 exporter.capture_and_resolve_symbols();
 ```
 
+##### Mapping Lifetimes and Dynamic Kernel Symbols (Linux)
+
+Process mappings are time-scoped. A mapping is live from its load time until either a matching unload or the end of the trace. Samples resolve against the mappings that were live at the sample's timestamp, not against the final state of the process.
+
+This matters for dynamic kernel code such as BPF JIT programs and trampolines. Their addresses are reused as programs load and unload.
+
+Dynamic kernel symbols are tracked by a `DynamicKernelSymbols` object (`helpers/exporting/dynamic_kernel_symbols/`), which is separate from `ExportMachine`. It is filled with load and unload events and with already-loaded symbols, and is passed to `ExportMachine::add_kernel_mappings_with(kernel_symbols, Some(&mut symbols))`. Passing `None` withholds `/proc/kallsyms` symbols tagged `[bpf]`, so BPF frames remain unknown rather than resolving to a possibly stale program.
+
+`UniversalExporter` recordings, including `record-trace`, always track dynamic kernel symbols. `UniversalExporter` owns the object while recording, then hands it to the machine so that `add_kernel_mappings()` and `capture_and_resolve_symbols()` use it. Exporters built directly from a `PerfSession` do not collect it. While recording, `UniversalExporter`:
+
+- Opens system-wide `PERF_RECORD_KSYMBOL` descriptors before sampling starts. These record every BPF load and unload on the host, regardless of PID or CPU sampling filters. The time these descriptors are enabled is the object's capture start time; records timestamped before it are ignored.
+- Enumerates already-loaded BPF programs at startup. This is best effort, needs sufficient privileges, and is reconciled with the KSYMBOL stream.
+- Keeps the load history of every symbol in `DynamicKernelSymbols`. The final `/proc/kallsyms` names are used only for addresses outside every tracked generation. Such a fallback name is not time-scoped: if an unobserved program (for example, one loaded before startup whose snapshot did not finish before recording stopped) unloads and its address is reused before symbols are resolved, its earlier samples get the later program's name.
+- Attributes a generation to a process only when one of that process's sampled kernel frames falls inside it. Each such generation becomes a separate kernel mapping in that process. If the program unloaded during the trace, the mapping also gets an unload.
+
+**Mapping identity and replay.** An unload retires the inclusive address range of one mapping ID in one process, starting at its timestamp. Retiring a mapping can reveal an older overlapping mapping again.
+
+When several replay steps share a timestamp, they are ordered as follows:
+
+1. Process create comes first.
+2. Unloads of previously loaded mappings come before loads and samples.
+3. A mapping loaded and unloaded at the same timestamp replays its load before its own unload.
+4. Process exit comes last.
+
+Among overlapping live mappings, the most recently replayed load takes precedence. Equal-time loads are ordered so that this precedence matches the exporter's own lookup.
+
+**NetTrace.** Unloads are written as the `Universal.System` event `ProcessMappingUnload` (stable ID 6). The payload holds three varints: mapping ID, start address, and inclusive end address. Readers must understand this event to resolve samples by time; TraceEvent/PerfView support is proposed in microsoft/perfview#2510 and is not in a released reader yet. Older readers ignore the unknown event and use each mapping's final state, so they can attribute samples to a later program that reused the same address. Unloads are produced for any `DynamicKernelSymbols` passed to finalization, whether it was filled by `UniversalExporter` or directly through its API.
+
+**Loss handling.** Attribution is best effort:
+
+- **Lifecycle records lost.** Ring loss and malformed KSYMBOL records are counted as lost events, which NetTrace writes as sequence-number gaps so readers know the trace is incomplete. Symbols are still resolved from the records that were received, so frames near a lost load or unload may be unknown or attributed with approximate lifetimes.
+- **No lifecycle coverage.** If KSYMBOL is supported but system-wide descriptors could not be opened, `UniversalExporter` hands no dynamic kernel symbols to the machine, so only `[bpf]` names are withheld. Kernels without KSYMBOL support fall back to final `/proc/kallsyms` names.
+
 #### Helpers System (`helpers` module)
 
 Helpers are the way to layer non-platform-level functionality on top of platform functionality.

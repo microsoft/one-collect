@@ -940,7 +940,8 @@ fn qpc_time() -> u64 {
 impl ExportMachineOSHooks for ExportMachine {
     fn os_add_kernel_mappings_with(
         &mut self,
-        kernel_symbols: &mut impl ExportSymbolReader) {
+        kernel_symbols: &mut impl ExportSymbolReader,
+        _dynamic_symbols: Option<&mut DynamicKernelSymbols>) {
         let mut frames = Vec::new();
         let mut addrs = HashSet::new();
 
