@@ -1623,30 +1623,6 @@ impl ExportMachineOSHooks for ExportMachine {
 
         let dynamic_ranges = dynamic.range_index();
 
-        if !dynamic.is_empty() {
-            let stats = dynamic.stats();
-
-            info!("Dynamic kernel symbols: generations={}, registers={}, unregisters={}, \
-                unmatched_unregisters={}, implicit_unloads={}, mismatched_unregisters={}, \
-                duplicates={}, invalid={}, snapshot_symbols={}",
-                dynamic.symbols().len(), stats.registers, stats.unregisters,
-                stats.unmatched_unregisters, stats.implicit_unloads,
-                stats.mismatched_unregisters, stats.duplicates, stats.invalid,
-                stats.snapshot_symbols);
-
-            if stats.implicit_unloads != 0 || stats.mismatched_unregisters != 0 {
-                warn!("Dynamic kernel symbol records were lost or inconsistent, \
-                    some BPF frames may be attributed with approximate load times");
-            }
-
-            let lost = self.lost_events();
-
-            if lost != 0 {
-                warn!("{} events were lost, dynamic kernel symbol records may be missing \
-                    so some BPF frames may be unknown or have approximate load times", lost);
-            }
-        }
-
         // Phase 2: Read kernel symbols once, keeping only those that match
         // a collected IP. This avoids re-reading /proc/kallsyms per-process.
         kernel_symbols.reset();

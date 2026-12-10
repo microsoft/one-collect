@@ -17,6 +17,8 @@
 //! taken. It is filled while recording and passed to
 //! [`ExportMachine::add_kernel_mappings_with`](super::ExportMachine::add_kernel_mappings_with).
 
+use tracing::{info, warn};
+
 use crate::intern::InternedStrings;
 
 mod events;
@@ -179,6 +181,28 @@ impl DynamicKernelSymbols {
         {
             let _ = strings;
             self.history.apply_snapshots_with(|_, _| false, |_| false);
+        }
+
+        self.log_stats();
+    }
+
+    fn log_stats(&self) {
+        if self.is_empty() {
+            return;
+        }
+        let stats = self.stats();
+
+        info!("Dynamic kernel symbols: generations={}, registers={}, unregisters={}, \
+            unmatched_unregisters={}, implicit_unloads={}, mismatched_unregisters={}, \
+            duplicates={}, invalid={}, snapshot_symbols={}",
+            self.symbols().len(), stats.registers, stats.unregisters,
+            stats.unmatched_unregisters, stats.implicit_unloads,
+            stats.mismatched_unregisters, stats.duplicates, stats.invalid,
+            stats.snapshot_symbols);
+
+        if stats.implicit_unloads != 0 || stats.mismatched_unregisters != 0 {
+            warn!("Dynamic kernel symbol records were lost or inconsistent, \
+                some BPF frames may be attributed with approximate load times");
         }
     }
 
