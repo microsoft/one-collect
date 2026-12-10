@@ -712,7 +712,8 @@ pub trait ExportSettingsLinuxExt {
     /// lifetimes. This snapshots loaded BPF programs, observes BPF activity
     /// system wide and emits mapping unload events, which older readers
     /// ignore. When not enabled, BPF names are withheld rather than guessed
-    /// from the final kernel symbol table.
+    /// from the final kernel symbol table. `UniversalExporter` always enables
+    /// this; the setting applies to exporters built directly from a session.
     fn with_bpf_symbols(self) -> Self;
 }
 
@@ -2713,7 +2714,9 @@ impl UniversalExporterOSHooks for UniversalExporter {
         mut self,
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
-        let settings = self.settings()?;
+        let mut settings = self.settings()?;
+        // Universal exports always track BPF symbol lifetimes.
+        settings.os.bpf_symbols = true;
         let bpf_symbols = settings.os.bpf_symbols;
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
