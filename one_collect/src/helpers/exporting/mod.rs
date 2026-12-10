@@ -1836,7 +1836,7 @@ impl ExportMachine {
 
     /// Adds kernel mappings for sampled kernel addresses from
     /// `kernel_symbols`. When `dynamic_symbols` is provided, it is
-    /// reconciled and samples in dynamic kernel code (e.g. BPF programs)
+    /// used to build the load history, and samples in dynamic kernel code (e.g. BPF programs)
     /// resolve against the code that was loaded when they were taken.
     /// Otherwise, BPF symbols from `kernel_symbols` are not used, since they
     /// only describe what was loaded at finalization.
@@ -2292,8 +2292,8 @@ mod tests {
             self.symbols.add_loaded_symbol(time, address, len, kind, name_id, SnapshotName::Exact);
         }
 
-        fn reconcile(&mut self) {
-            self.symbols.reconcile(self.machine.strings());
+        fn build_history(&mut self) {
+            self.symbols.build_history(self.machine.strings());
         }
 
         fn finalize(&mut self) {
@@ -2331,7 +2331,7 @@ mod tests {
             }
             // The same registration may be reported by multiple perf events.
             machine.add_event(10, X, 64, DynamicKernelSymbolKind::Bpf, false, "B");
-            machine.reconcile();
+            machine.build_history();
             assert_eq!(Some("A"), dynamic_name(&machine, X, 9));
             assert_eq!(Some("C"), dynamic_name(&machine, X, 10));
             assert_eq!(Some("C"), dynamic_name(&machine, X, 11));
@@ -2374,7 +2374,7 @@ mod tests {
         let mut machine = dynamic_test_machine();
         machine.add_ksymbol_record(
             1, u64::MAX - 1, 4, DynamicKernelSymbolKind::OutOfLine, false, "[bpf] bpf_trampoline_x");
-        machine.reconcile();
+        machine.build_history();
         assert_eq!(1, machine.symbols.stats().invalid);
         assert!(!machine.symbols.has_uncertain_ranges());
     }
@@ -2401,7 +2401,7 @@ mod tests {
             machine.add_ksymbol_record(
                 20, X, 4096, DynamicKernelSymbolKind::OutOfLine, true, NAME);
 
-            machine.reconcile();
+            machine.build_history();
 
             assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
             assert_eq!(None, dynamic_name(&machine, X + 128, 15));
@@ -2423,7 +2423,7 @@ mod tests {
                 machine.add_ksymbol_record(20, X, 4096, DynamicKernelSymbolKind::OutOfLine, true, NAME);
             }
             machine.add_ksymbol_record(30, X, 4096, DynamicKernelSymbolKind::OutOfLine, false, NAME);
-            machine.reconcile();
+            machine.build_history();
 
             assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
             assert_eq!(None, dynamic_name(&machine, X + 64, 35));
@@ -2441,7 +2441,7 @@ mod tests {
                 let mut machine = dynamic_test_machine();
                 machine.add_event(manual_time, X, invalid_len, DynamicKernelSymbolKind::OutOfLine, false, NAME);
                 machine.add_ksymbol_record(10, X, 4096, DynamicKernelSymbolKind::OutOfLine, false, NAME);
-                machine.reconcile();
+                machine.build_history();
 
                 assert_eq!(1, machine.symbols.stats().invalid);
                 assert_eq!(Some(NAME), dynamic_name(&machine, X, 10));
@@ -2464,7 +2464,7 @@ mod tests {
                         10, X, 4096, DynamicKernelSymbolKind::OutOfLine, unregister, NAME);
                 }
             }
-            machine.reconcile();
+            machine.build_history();
 
             assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 10));
             assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 11));
@@ -2489,7 +2489,7 @@ mod tests {
             if perf_unload_first == Some(false) {
                 machine.add_ksymbol_record(20, X, 4096, DynamicKernelSymbolKind::OutOfLine, true, NAME);
             }
-            machine.reconcile();
+            machine.build_history();
 
             assert_eq!(Some(NAME), dynamic_name(&machine, X + 64, 15));
             assert_eq!(None, dynamic_name(&machine, X + 128, 15));
@@ -2508,7 +2508,7 @@ mod tests {
             machine.add_ksymbol_record(10, X, 4096, DynamicKernelSymbolKind::OutOfLine, false, NAME);
             machine.add_event(overlap_time, X + 64, 16, DynamicKernelSymbolKind::Bpf, false, "other");
             machine.add_event(20, X, 128, DynamicKernelSymbolKind::OutOfLine, true, NAME);
-            machine.reconcile();
+            machine.build_history();
 
             assert_eq!(None, dynamic_name(&machine, X + 32, 12));
             if overlap_time < 10 {
@@ -2528,7 +2528,7 @@ mod tests {
         machine.add_ksymbol_record(5, X + 64, 4096, DynamicKernelSymbolKind::OutOfLine, true, NAME);
         machine.add_ksymbol_record(10, X, 4096, DynamicKernelSymbolKind::OutOfLine, false, NAME);
         machine.add_event(20, X, 128, DynamicKernelSymbolKind::OutOfLine, true, NAME);
-        machine.reconcile();
+        machine.build_history();
 
         assert_eq!(Some(NAME), dynamic_name(&machine, X + 32, 15));
     }
@@ -2542,7 +2542,7 @@ mod tests {
         machine.add_event(10, X, 64, DynamicKernelSymbolKind::Bpf, true, "A");
         machine.add_ksymbol_record(10, X, 64, DynamicKernelSymbolKind::Bpf, true, "A");
         machine.add_event(10, X, 64, DynamicKernelSymbolKind::Bpf, false, "A");
-        machine.reconcile();
+        machine.build_history();
 
         assert_eq!(Some("A"), dynamic_name(&machine, X, 5));
         assert_eq!(Some("A"), dynamic_name(&machine, X, 15));

@@ -35,7 +35,7 @@ pub struct UniversalExporter {
     parsed_hooks: Vec<BoxedParsedCallback>,
     drop_hooks: Vec<BoxedDropCallback>,
     cpu_buf_bytes: usize,
-    /* Filled while recording; None when lifetimes cannot be tracked. */
+    /* Filled while recording; None when load history cannot be tracked. */
     #[cfg(target_os = "linux")]
     pub(crate) dynamic_kernel_symbols: Option<Writable<DynamicKernelSymbols>>,
 }

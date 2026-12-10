@@ -1575,7 +1575,7 @@ impl ExportMachineOSHooks for ExportMachine {
          */
         let withhold_bpf_names = dynamic_symbols.is_none();
         if let Some(dynamic) = dynamic_symbols.as_deref_mut() {
-            dynamic.reconcile(&self.strings);
+            dynamic.build_history(&self.strings);
         }
         let no_dynamic_symbols = DynamicKernelSymbols::default();
         let dynamic = dynamic_symbols.as_deref().unwrap_or(&no_dynamic_symbols);
@@ -1636,14 +1636,14 @@ impl ExportMachineOSHooks for ExportMachine {
 
             if stats.implicit_unloads != 0 || stats.mismatched_unregisters != 0 {
                 warn!("Dynamic kernel symbol records were lost or inconsistent, \
-                    some BPF frames may be attributed with approximate lifetimes");
+                    some BPF frames may be attributed with approximate load times");
             }
 
             let lost = self.lost_events();
 
             if lost != 0 {
                 warn!("{} events were lost, dynamic kernel symbol records may be missing \
-                    so some BPF frames may be unknown or have approximate lifetimes", lost);
+                    so some BPF frames may be unknown or have approximate load times", lost);
             }
         }
 
@@ -2121,7 +2121,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
         let mut settings = self.settings()?;
-        // Universal exports always track dynamic kernel symbol lifetimes.
+        // Universal exports always track dynamic kernel symbol load history.
         settings.os.dynamic_kernel_symbols = true;
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
@@ -2169,7 +2169,7 @@ impl UniversalExporterOSHooks for UniversalExporter {
                 let lifecycle_missing = !system_wide_ksymbols && ksymbol_records_supported();
                 if lifecycle_missing {
                     /*
-                     * Lifetimes would be incomplete, so do not use dynamic
+                     * The load history would be incomplete, so do not use dynamic
                      * kernel symbols, including stale BPF names in kallsyms.
                      */
                     self.dynamic_kernel_symbols = None;
@@ -2652,7 +2652,7 @@ mod tests {
             },
         ];
         snapshot(&mut machine, functions, 3 * SEC, true);
-        reconcile(&mut machine);
+        build_history(&mut machine);
         assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 2 * SEC).is_some());
         assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X + 128, 4 * SEC).is_none());
         assert!(machine.dynamic_kernel_symbols().unwrap().find(BPF_X + 256, 3 * SEC).is_some());
@@ -2753,8 +2753,8 @@ mod tests {
             name_is_exact: true,
             tag_is_known: true,
         }], u64::MAX, true);
-        reconcile(&mut machine);
-        reconcile(&mut machine);
+        build_history(&mut machine);
+        build_history(&mut machine);
         assert_eq!(None, machine.dynamic_kernel_symbols().unwrap().find(BPF_X, SEC));
         assert_eq!(2 * SEC, machine.dynamic_kernel_symbols().unwrap().find(BPF_X, 3 * SEC).unwrap().load_time());
         assert_eq!(0, machine.dynamic_kernel_symbols().unwrap().stats().snapshot_symbols);
@@ -2921,9 +2921,9 @@ mod tests {
         dynamic_symbols(machine).add_loaded_symbol(time, addr, len, kind, name_id, SnapshotName::Exact);
     }
 
-    fn reconcile(machine: &mut ExportMachine) {
+    fn build_history(machine: &mut ExportMachine) {
         let strings = &machine.strings;
-        machine.dynamic_kernel_symbols.as_mut().unwrap().reconcile(strings);
+        machine.dynamic_kernel_symbols.as_mut().unwrap().build_history(strings);
     }
 
     fn snapshot(

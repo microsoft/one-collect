@@ -11,8 +11,8 @@
 //! happened to precede it in kallsyms at finalization time.
 //!
 //! [`DynamicKernelSymbols`] collects load and unload events and
-//! observations of already loaded symbols, and reconciles them into one
-//! [`DynamicKernelSymbol`] per load-to-unload lifetime so that samples can
+//! observations of already loaded symbols, and builds a load history of one
+//! [`DynamicKernelSymbol`] per load so that samples can
 //! be resolved against the code that was actually present when they were
 //! taken. It is filled while recording and passed to
 //! [`ExportMachine::add_kernel_mappings_with`](super::ExportMachine::add_kernel_mappings_with).
@@ -20,7 +20,7 @@
 use crate::intern::InternedStrings;
 
 mod events;
-mod lifetimes;
+mod history;
 #[cfg(target_os = "linux")]
 pub(crate) mod names;
 mod ranges;
@@ -28,8 +28,8 @@ mod ranges;
 mod samples;
 
 use events::{LoadUnloadEvent, LoadUnloadEvents};
-use lifetimes::SymbolLifetimes;
-pub use lifetimes::{DynamicKernelSymbol, DynamicKernelSymbolKind, DynamicKernelSymbolStats};
+use history::LoadHistory;
+pub use history::{DynamicKernelSymbol, DynamicKernelSymbolKind, DynamicKernelSymbolStats};
 pub(crate) use ranges::DynamicKernelRangeIndex;
 #[cfg(target_os = "linux")]
 pub(crate) use samples::{count_ambiguous_dynamic_kernel_addresses, DynamicKernelSampleIndex};
@@ -45,17 +45,17 @@ pub enum SnapshotName {
     Synthesized { tag_known: bool },
 }
 
-/// Dynamic kernel symbols and their load-to-unload lifetimes.
+/// Dynamic kernel symbols and their load history.
 ///
 /// Fill it with [`Self::add_event`] and [`Self::add_loaded_symbol`] in any
-/// order, then call [`Self::reconcile`] before lookups. Kernel mapping
-/// finalization reconciles it automatically. Names are IDs in the string
+/// order, then call [`Self::build_history`] before lookups. Kernel mapping
+/// finalization builds it automatically. Names are IDs in the string
 /// table of the [`ExportMachine`](super::ExportMachine) it is used with.
 #[derive(Default)]
 pub struct DynamicKernelSymbols {
     capture_start_time: u64,
     events: LoadUnloadEvents,
-    lifetimes: SymbolLifetimes,
+    history: LoadHistory,
 }
 
 impl DynamicKernelSymbols {
@@ -80,7 +80,7 @@ impl DynamicKernelSymbols {
     /// Records that `name_id` was loaded (or unloaded, when `unload` is
     /// true) at `[address, address + len)` at `time`. Events may be added
     /// in any order; they are replayed in timestamp order by
-    /// [`Self::reconcile`]. The extent is treated as exact.
+    /// [`Self::build_history`]. The extent is treated as exact.
     pub fn add_event(
         &mut self,
         time: u64,
@@ -114,7 +114,7 @@ impl DynamicKernelSymbols {
             .is_some_and(|function| function.starts_with(names::BPF_TRAMPOLINE_PREFIX)) && len != 0 &&
             address.checked_add(len).is_some();
         let len = if extent_normalized {
-            self.lifetimes.mask_uncertain_range(address, len);
+            self.history.mask_uncertain_range(address, len);
             1
         } else {
             len
@@ -151,19 +151,21 @@ impl DynamicKernelSymbols {
         kind: DynamicKernelSymbolKind,
         name_id: usize,
         name: SnapshotName) {
-        self.lifetimes.add_loaded_symbol(time, address, len, kind, name_id, name);
+        self.history.add_loaded_symbol(time, address, len, kind, name_id, name);
         self.events.mark_needs_replay();
     }
 
-    /// Reconciles all events and loaded symbols added so far into
-    /// lifetimes. `strings` is the table the name IDs were interned in.
-    pub fn reconcile(
+    /// Builds the load history from all events and loaded symbols added so
+    /// far. It can be called again after adding more; each call rebuilds
+    /// from everything added. `strings` is the table the name IDs were
+    /// interned in.
+    pub fn build_history(
         &mut self,
         strings: &InternedStrings) {
-        self.events.replay_into(&mut self.lifetimes);
+        self.events.replay_into(&mut self.history);
 
         #[cfg(target_os = "linux")]
-        self.lifetimes.apply_snapshots_with(
+        self.history.apply_snapshots_with(
             |left, right| {
                 match (strings.from_id(left), strings.from_id(right)) {
                     (Ok(left), Ok(right)) => names::bpf_identity_tag(left).zip(names::bpf_identity_tag(right))
@@ -176,30 +178,30 @@ impl DynamicKernelSymbols {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = strings;
-            self.lifetimes.apply_snapshots_with(|_, _| false, |_| false);
+            self.history.apply_snapshots_with(|_, _| false, |_| false);
         }
     }
 
-    pub fn is_empty(&self) -> bool { self.lifetimes.is_empty() }
+    pub fn is_empty(&self) -> bool { self.history.is_empty() }
 
-    /// All lifetimes in the order they were reconciled.
-    pub fn symbols(&self) -> &[DynamicKernelSymbol] { self.lifetimes.symbols() }
+    /// Every load in the history, in the order it was built.
+    pub fn symbols(&self) -> &[DynamicKernelSymbol] { self.history.symbols() }
 
-    pub fn stats(&self) -> &DynamicKernelSymbolStats { self.lifetimes.stats() }
+    pub fn stats(&self) -> &DynamicKernelSymbolStats { self.history.stats() }
 
     /// Finds the symbol containing `address` that was loaded at `time`.
     pub fn find(
         &self,
         address: u64,
         time: u64) -> Option<&DynamicKernelSymbol> {
-        self.lifetimes.find(address, time)
+        self.history.find(address, time)
     }
 
     /// Whether `address` lies inside any symbol or masked uncertain range.
     pub fn any_contains(
         &self,
         address: u64) -> bool {
-        self.lifetimes.any_contains(address)
+        self.history.any_contains(address)
     }
 
     /// Whether `address` lies inside a symbol still loaded at the end of
@@ -207,7 +209,7 @@ impl DynamicKernelSymbols {
     pub fn open_contains(
         &self,
         address: u64) -> bool {
-        self.lifetimes.open_contains(address)
+        self.history.open_contains(address)
     }
 
     /// Clips an inclusive `[start, end]` range so that it does not extend
@@ -217,21 +219,21 @@ impl DynamicKernelSymbols {
         &self,
         start: u64,
         end: u64) -> u64 {
-        self.lifetimes.clip_end(start, end)
+        self.history.clip_end(start, end)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn range_index(&self) -> &DynamicKernelRangeIndex {
-        self.lifetimes.range_index()
+        self.history.range_index()
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn has_uncertain_ranges(&self) -> bool {
-        self.lifetimes.has_uncertain_ranges()
+        self.history.has_uncertain_ranges()
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn stats_mut(&mut self) -> &mut DynamicKernelSymbolStats {
-        self.lifetimes.stats_mut()
+        self.history.stats_mut()
     }
 }

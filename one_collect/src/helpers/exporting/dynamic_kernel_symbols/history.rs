@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Load-to-unload lifetimes of dynamic kernel symbols, reconciled from
-//! load/unload events and loaded symbol observations.
+//! Load history of dynamic kernel symbols, built from load/unload events
+//! and loaded symbol observations.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -32,7 +32,7 @@ impl DynamicKernelSymbolKind {
     }
 }
 
-/// A single lifetime (generation) of a dynamic kernel symbol.
+/// A single load (generation) of a dynamic kernel symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicKernelSymbol {
     start: u64,
@@ -159,9 +159,9 @@ struct LifecycleRecord {
     unregister: bool,
 }
 
-/// The lifetimes of dynamic kernel symbols, one per load.
+/// Every load of dynamic kernel symbols, with when and where it was loaded.
 #[derive(Default)]
-pub(crate) struct SymbolLifetimes {
+pub(crate) struct LoadHistory {
     symbols: Vec<DynamicKernelSymbol>,
     open: BTreeMap<u64, usize>,
     snapshots: Vec<SnapshotSymbol>,
@@ -181,7 +181,7 @@ pub(crate) struct SymbolLifetimes {
     max_len: u64,
 }
 
-impl SymbolLifetimes {
+impl LoadHistory {
     #[cfg(test)]
     pub(crate) fn new() -> Self { Self::default() }
 
@@ -849,7 +849,7 @@ mod tests {
     const X: u64 = 0xffffffffc0000000;
     const SEC: u64 = 1_000_000_000;
 
-    fn names(symbols: &SymbolLifetimes, address: u64, time: u64) -> Option<usize> {
+    fn names(symbols: &LoadHistory, address: u64, time: u64) -> Option<usize> {
         symbols.find(address, time).map(|symbol| symbol.name_id())
     }
 
@@ -859,7 +859,7 @@ mod tests {
         let mut rand = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
         let kinds = [DynamicKernelSymbolKind::Bpf, DynamicKernelSymbolKind::OutOfLine];
         for _ in 0..500 {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             let mut time = 0;
             for step in 0..rand(50) {
                 time += rand(3);
@@ -892,7 +892,7 @@ mod tests {
     #[test]
     fn address_reuse_is_time_scoped() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn unload_without_register_is_valid_until_unload() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.unregister(5 * SEC, X, 64, bpf, 7);
 
@@ -934,7 +934,7 @@ mod tests {
     #[test]
     fn unmatched_unregister_starts_after_prior_occupant() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn unmatched_unregister_closes_overlapping_open_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(4 * SEC, X + 128, 64, bpf, 2);
 
@@ -963,7 +963,7 @@ mod tests {
     #[test]
     fn register_over_open_generation_closes_it() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.register(SEC, X, 256, bpf, 1);
         /* Unregister of the first program was lost */
@@ -980,7 +980,7 @@ mod tests {
     #[test]
     fn duplicates_and_invalid_records_are_ignored() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.register(SEC, X, 64, bpf, 1);
         symbols.register(SEC, X, 64, bpf, 1);
@@ -1000,7 +1000,7 @@ mod tests {
     fn duplicate_lifecycle_records_require_matching_kind() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         let out_of_line = DynamicKernelSymbolKind::OutOfLine;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.register(10, X, 64, out_of_line, 1);
 
@@ -1021,7 +1021,7 @@ mod tests {
     fn historical_unregister_duplicate_requires_matching_kind() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         let out_of_line = DynamicKernelSymbolKind::OutOfLine;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, out_of_line, 1);
 
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn replay_preserves_invalid_snapshot_count() {
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.add_snapshot(SEC, X, 0, DynamicKernelSymbolKind::Bpf, 1);
         assert_eq!(1, symbols.stats().invalid);
 
@@ -1047,7 +1047,7 @@ mod tests {
     #[test]
     fn clip_end_stops_at_dynamic_code() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.register(SEC, X, 64, bpf, 1);
         symbols.unregister(2 * SEC, X, 64, bpf, 1);
@@ -1063,7 +1063,7 @@ mod tests {
     #[test]
     fn range_queries_handle_overlaps_and_uncertain_ranges() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
         symbols.register(3 * SEC, X + 128, 64, bpf, 2);
@@ -1096,7 +1096,7 @@ mod tests {
     #[test]
     fn range_index_updates_after_lifecycle_and_snapshot_changes() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         assert!(!symbols.range_index().any_contains(X));
         symbols.register(10, X, 64, bpf, 1);
         assert!(symbols.range_index().open_contains(X));
@@ -1111,7 +1111,7 @@ mod tests {
     #[test]
     fn snapshot_without_records_stays_open() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         symbols.add_snapshot(SEC, X, 64, bpf, 1);
         symbols.apply_snapshots();
@@ -1124,7 +1124,7 @@ mod tests {
 
     #[test]
     fn snapshot_matching_later_registration_does_not_backdate_across_unload() {
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         let bpf = DynamicKernelSymbolKind::Bpf;
         symbols.register(1, X, 64, bpf, 1);
         symbols.unregister(5, X, 64, bpf, 1);
@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn snapshot_bounded_by_surrounding_generations() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         /* Unloaded before the snapshot; a register for 2 was never seen */
         symbols.unregister(SEC, X, 64, bpf, 9);
@@ -1164,7 +1164,7 @@ mod tests {
     #[test]
     fn snapshot_described_by_records_is_ignored() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
 
         /* Loaded before tracking, unloaded during it */
         symbols.unregister(4 * SEC, X, 64, bpf, 1);
@@ -1182,7 +1182,7 @@ mod tests {
     #[test]
     fn snapshot_reconciles_conflicting_generation_and_lost_register() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(4 * SEC, X + 128, 64, bpf, 2);
         symbols.add_snapshot(2 * SEC, X + 128, 64, bpf, 2);
@@ -1198,7 +1198,7 @@ mod tests {
     #[test]
     fn snapshot_closes_conflicting_open_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(SEC, X, 64, bpf, 1);
         symbols.add_snapshot(2 * SEC, X, 64, bpf, 2);
         symbols.apply_snapshots();
@@ -1211,7 +1211,7 @@ mod tests {
     #[test]
     fn tied_snapshot_does_not_retire_distinct_replacement() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 64, bpf, 2);
@@ -1227,7 +1227,7 @@ mod tests {
     #[test]
     fn tied_snapshot_outside_later_unloaded_replacement_keeps_lifetime() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 32, bpf, 2);
@@ -1243,7 +1243,7 @@ mod tests {
     #[test]
     fn unregister_after_tied_implicit_retire_is_observed() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.register(40, X + 32, 64, bpf, 2);
         symbols.unregister(40, X, 64, bpf, 1);
@@ -1258,7 +1258,7 @@ mod tests {
     #[test]
     fn tied_snapshot_does_not_name_nameless_replacement() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 64, bpf, 3);
@@ -1273,7 +1273,7 @@ mod tests {
     #[test]
     fn tied_synthesized_snapshot_uses_recorded_generation_name() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.add_loaded_symbol(20, X, 64, bpf, 2, SnapshotName::Synthesized { tag_known: true });
@@ -1285,7 +1285,7 @@ mod tests {
     #[test]
     fn snapshot_preserves_mismatched_unregister_at_same_address() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(4 * SEC, X, 64, bpf, 2);
         symbols.add_snapshot(2 * SEC, X, 64, bpf, 2);
@@ -1299,7 +1299,7 @@ mod tests {
     #[test]
     fn snapshot_preserves_later_unmatched_unregister_and_unknown_transition() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.unregister(40, X + 16, 32, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
         symbols.add_snapshot(30, X, 64, bpf, 1);
@@ -1318,7 +1318,7 @@ mod tests {
     #[test]
     fn snapshot_preserves_later_unregister_when_generation_already_described() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(40, X + 16, 32, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1334,7 +1334,7 @@ mod tests {
     fn snapshot_keeps_recorded_lifetime_before_later_unmatched_unregister() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for (offset, len) in [(0, 64), (0, 32), (16, 32)] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             symbols.register(10, X, 64, bpf, 1);
             symbols.unregister(40, X, 64, bpf, 1);
             symbols.unregister(50, X + offset, len, bpf, 2);
@@ -1353,7 +1353,7 @@ mod tests {
     #[test]
     fn implicit_retirement_does_not_bound_a_later_unmatched_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(50, X, 32, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1368,7 +1368,7 @@ mod tests {
     #[test]
     fn snapshot_preserves_observed_conflicting_generation_before_snapshot() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 2);
         symbols.unregister(40, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1383,7 +1383,7 @@ mod tests {
     #[test]
     fn snapshot_still_uses_observed_later_registration_as_boundary() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(30, X, 64, bpf, 2);
         symbols.unregister(40, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1397,7 +1397,7 @@ mod tests {
     #[test]
     fn snapshot_after_conflict_can_match_preserved_unregister() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.unregister(40, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
         symbols.add_snapshot(35, X, 64, bpf, 2);
@@ -1414,7 +1414,7 @@ mod tests {
     fn later_snapshot_starts_after_preserved_unregister() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             symbols.unregister(40, X + 16, 32, bpf, 2);
             symbols.add_snapshot(25, X, 64, bpf, 1);
             if separate_passes {
@@ -1435,7 +1435,7 @@ mod tests {
     fn conflicting_snapshots_keep_earlier_observations() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             symbols.unregister(40, X, 64, bpf, 2);
             symbols.add_snapshot(20, X, 64, bpf, 2);
             symbols.add_snapshot(22, X, 64, bpf, 2);
@@ -1460,7 +1460,7 @@ mod tests {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
             for (offset, len) in [(0, 64), (16, 32)] {
-                let mut symbols = SymbolLifetimes::new();
+                let mut symbols = LoadHistory::new();
                 symbols.add_snapshot(20, X, 64, bpf, 1);
                 symbols.add_snapshot(23, X, 64, bpf, 1);
                 if separate_passes {
@@ -1483,7 +1483,7 @@ mod tests {
     fn incremental_older_snapshot_preserves_later_observation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for (offset, len) in [(0, 64), (16, 32)] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             symbols.add_snapshot(30, X + offset, len, bpf, 2);
             symbols.apply_snapshots();
             symbols.add_snapshot(20, X, 64, bpf, 1);
@@ -1500,7 +1500,7 @@ mod tests {
     #[test]
     fn incremental_snapshot_replay_preserves_later_records_and_invalid_counts() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.add_snapshot(30, X, 64, bpf, 2);
         symbols.apply_snapshots();
         symbols.register(35, X, 64, bpf, 3);
@@ -1526,8 +1526,8 @@ mod tests {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for observed_register in [false, true] {
             for invalid_snapshot in [false, true] {
-                let mut ordered = SymbolLifetimes::new();
-                let mut incremental = SymbolLifetimes::new();
+                let mut ordered = LoadHistory::new();
+                let mut incremental = LoadHistory::new();
                 ordered.add_snapshot(20, X, 64, bpf, 1);
                 incremental.add_snapshot(20, X, 64, bpf, 1);
                 incremental.apply_snapshots();
@@ -1568,7 +1568,7 @@ mod tests {
     #[test]
     fn repeated_reconciliation_retains_records_and_invalid_snapshot_count() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut incremental = SymbolLifetimes::new();
+        let mut incremental = LoadHistory::new();
         incremental.add_snapshot(20, X, 64, bpf, 1);
         incremental.apply_snapshots();
         incremental.unregister(40, X, 64, bpf, 2);
@@ -1583,7 +1583,7 @@ mod tests {
         incremental.add_snapshot(45, X, 64, bpf, 4);
         incremental.apply_snapshots();
 
-        let mut ordered = SymbolLifetimes::new();
+        let mut ordered = LoadHistory::new();
         ordered.unregister(40, X, 64, bpf, 2);
         ordered.register(50, X, 64, bpf, 3);
         ordered.unregister(60, X, 64, bpf, 3);
@@ -1602,8 +1602,8 @@ mod tests {
     #[test]
     fn older_incremental_snapshot_matches_ordered_reconciliation_with_unregister() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut ordered = SymbolLifetimes::new();
-        let mut incremental = SymbolLifetimes::new();
+        let mut ordered = LoadHistory::new();
+        let mut incremental = LoadHistory::new();
         for symbols in [&mut ordered, &mut incremental] {
             symbols.unregister(40, X + 16, 32, bpf, 2);
         }
@@ -1628,7 +1628,7 @@ mod tests {
     #[test]
     fn unregister_at_snapshot_time_bounds_the_previous_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.unregister(25, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
         symbols.apply_snapshots();
@@ -1642,7 +1642,7 @@ mod tests {
     fn matching_snapshot_at_unregister_time_does_not_reopen_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for observed_register in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             if observed_register {
                 symbols.register(10, X, 64, bpf, 1);
             }
@@ -1660,7 +1660,7 @@ mod tests {
     #[test]
     fn snapshot_at_unregister_time_preserves_new_observed_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 64, bpf, 1);
@@ -1676,7 +1676,7 @@ mod tests {
     #[test]
     fn synthesized_snapshot_matching_tag_at_unregister_time_is_bounded() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.add_loaded_symbol(20, X, 64, bpf, 2, SnapshotName::Synthesized { tag_known: true });
@@ -1691,7 +1691,7 @@ mod tests {
     fn snapshot_at_unnamed_unregister_time_is_bounded() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for observed_register in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             if observed_register {
                 symbols.register(10, X, 64, bpf, 1);
             }
@@ -1709,7 +1709,7 @@ mod tests {
     fn snapshot_identifies_preloaded_unnamed_generation_until_unregister() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for prior in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             if prior {
                 symbols.register(5, X, 64, bpf, 3);
                 symbols.unregister(10, X, 64, bpf, 3);
@@ -1731,7 +1731,7 @@ mod tests {
     fn unnamed_unregister_does_not_merge_conflicting_snapshot_evidence() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             symbols.unregister(40, X, 64, bpf, 1);
             symbols.add_snapshot(20, X, 64, bpf, 2);
             if separate_passes {
@@ -1752,7 +1752,7 @@ mod tests {
     fn unnamed_unregister_does_not_merge_overlapping_lifecycle_evidence() {
         let bpf = DynamicKernelSymbolKind::Bpf;
         for exact in [false, true] {
-            let mut symbols = SymbolLifetimes::new();
+            let mut symbols = LoadHistory::new();
             symbols.register(10, X, 64, bpf, 3);
             symbols.unregister(40, X + 16, 32, bpf, 1);
             symbols.add_loaded_symbol(20, X + 16, 32, bpf, 2, if exact { SnapshotName::Exact } else { SnapshotName::Synthesized { tag_known: false } });

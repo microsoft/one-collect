@@ -144,7 +144,7 @@ pub(crate) fn count_ambiguous_dynamic_kernel_addresses(
 mod tests {
     use super::*;
     use super::super::DynamicKernelSymbolKind;
-    use super::super::lifetimes::SymbolLifetimes;
+    use super::super::history::LoadHistory;
 
     const SEC: u64 = 1_000_000_000;
     const BPF_X: u64 = 0xffffffffc0001000;
@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn reused_address_matches_only_samples_in_each_lifetime() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         for generation in 0..1000u64 {
             symbols.register(generation * 100, BPF_X, 64, bpf, generation as usize);
             symbols.unregister(generation * 100 + 50, BPF_X, 64, bpf, generation as usize);
@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn max_time_sample_selects_open_generation() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(10, BPF_X, 64, bpf, 0);
         symbols.unregister(20, BPF_X, 64, bpf, 0);
         symbols.register(30, BPF_X, 64, bpf, 1);
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn ambiguous_address_count_handles_disjoint_and_overlapping_ranges() {
         let bpf = DynamicKernelSymbolKind::Bpf;
-        let mut symbols = SymbolLifetimes::new();
+        let mut symbols = LoadHistory::new();
         symbols.register(SEC, BPF_X, 64, bpf, 0);
         symbols.unregister(2 * SEC, BPF_X, 64, bpf, 0);
         symbols.register(3 * SEC, BPF_X + 32, 64, bpf, 1);

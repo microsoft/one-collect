@@ -5,13 +5,13 @@
 //!
 //! Perf delivers records from each CPU's ring separately, so an earlier
 //! event can arrive after a later one has been seen. All events are kept
-//! here and replayed into [`SymbolLifetimes`] in timestamp order when
-//! dynamic kernel symbols are reconciled.
+//! here and replayed into [`LoadHistory`] in timestamp order when
+//! the load history is built.
 
 use std::collections::{HashMap, HashSet};
 
 use super::DynamicKernelSymbolKind;
-use super::lifetimes::SymbolLifetimes;
+use super::history::LoadHistory;
 
 #[derive(Clone, Copy)]
 pub(crate) struct LoadUnloadEvent {
@@ -44,7 +44,7 @@ impl LoadUnloadEvents {
 
     /// Replays all events in timestamp order into `symbols`, if any
     /// changed since the last replay.
-    pub(crate) fn replay_into(&mut self, symbols: &mut SymbolLifetimes) {
+    pub(crate) fn replay_into(&mut self, symbols: &mut LoadHistory) {
         if !self.needs_replay {
             return;
         }
@@ -325,7 +325,7 @@ impl LoadUnloadEvents {
     }
 }
 
-fn apply(symbols: &mut SymbolLifetimes, event: LoadUnloadEvent) {
+fn apply(symbols: &mut LoadHistory, event: LoadUnloadEvent) {
     if event.unregister {
         symbols.unregister(
             event.time, event.address, event.len, event.kind, event.name_id);
