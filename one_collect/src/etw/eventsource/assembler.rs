@@ -303,11 +303,11 @@ impl Assembler {
 
         let (env, data) = match envelope::parse(user_data) {
             Ok(parsed) => parsed,
-            Err(e) => return self.reject(&key, dropped, stale, Reject::Envelope(e)),
+            Err(e) => return self.reject(&key, timestamp, dropped, stale, Reject::Envelope(e)),
         };
 
         if env.total_chunks > MAX_TOTAL_CHUNKS || data.len() > MAX_MANIFEST_BYTES {
-            return self.reject(&key, dropped, stale, Reject::TooLarge);
+            return self.reject(&key, timestamp, dropped, stale, Reject::TooLarge);
         }
 
         let placement = match self.partials.get(&key) {
@@ -326,6 +326,12 @@ impl Assembler {
                 let (count, bytes) = partial.discard_older_than(timestamp);
                 stale += count;
                 self.total_bytes -= bytes;
+                // Every buffered chunk was from an older emission, so chunk 0
+                // starts a new partial.
+                if partial.chunks.is_empty() {
+                    *partial = Partial::new(env, now);
+                    dropped += 1;
+                }
             }
             Placement::Supersede { carry_from } => {
                 let old = self.partials.remove(&key).expect("partial present");
@@ -349,7 +355,7 @@ impl Assembler {
         let partial = self.partials.entry(key).or_insert_with(|| Partial::new(env, now));
 
         if partial.bytes + data.len() > MAX_MANIFEST_BYTES {
-            return self.reject(&key, dropped, stale, Reject::TooLarge);
+            return self.reject(&key, timestamp, dropped, stale, Reject::TooLarge);
         }
 
         partial.insert(env.chunk_number, Chunk { timestamp, bytes: data.into() }, now);
@@ -367,9 +373,14 @@ impl Assembler {
         AddResult { outcome: ChunkOutcome::Pending, dropped, stale }
     }
 
-    /// Abandons `key`'s partial manifest, if any, and rejects the chunk.
-    fn reject(&mut self, key: &StreamKey, dropped: u64, stale: u64, reason: Reject) -> AddResult {
-        let dropped = dropped + u64::from(self.remove(key));
+    /// Rejects a chunk written at `timestamp` and abandons `key`'s partial
+    /// manifest, unless the chunk was written before the partial's chunk 0:
+    /// it then belongs to an older emission and leaves the partial alone.
+    fn reject(&mut self, key: &StreamKey, timestamp: i64, dropped: u64, stale: u64, reason: Reject) -> AddResult {
+        let older = self.partials.get(key)
+            .and_then(Partial::anchor)
+            .is_some_and(|anchor| timestamp < anchor);
+        let dropped = dropped + u64::from(!older && self.remove(key));
         AddResult { outcome: ChunkOutcome::Rejected(reason), dropped, stale }
     }
     /// Drops partials that exceeded the idle TTL or absolute max age.
@@ -528,16 +539,19 @@ mod tests {
 
     #[test]
     fn chunks_older_than_chunk_zero_are_discarded() {
-        let now = Instant::now();
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
         let mut a = Assembler::default();
 
         // Chunk 1 of an earlier emission (its chunk 0 was lost) is buffered,
         // then dropped when the next emission's chunk 0 shows it is older.
-        pending(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"old"), 5, now));
+        // Nothing of the old partial is left, so chunk 0 starts a new one.
+        pending(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"old"), 5, start));
         let r = a.add_chunk(key(1, 1), &build_chunk(2, 0, b"aa"), 10, now);
-        assert_eq!(r.stale, 1);
+        assert_eq!((r.dropped, r.stale), (1, 1));
         pending(r);
         assert_eq!(a.total_bytes(), 2);
+        assert_eq!(a.partials[&key(1, 1)].started_at, now);
 
         // A late chunk from the earlier emission is rejected without
         // abandoning the partial.
@@ -740,6 +754,25 @@ mod tests {
         assert_eq!(r.dropped, 1);
         assert_eq!(rejected(r), Reject::Envelope(EnvelopeError::BadMagic));
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn rejected_chunk_written_before_chunk_zero_keeps_the_partial() {
+        let now = Instant::now();
+        let mut a = Assembler::default();
+        pending(a.add_chunk(key(1, 1), &build_chunk(2, 0, b"aa"), 10, now));
+
+        // Both were written before chunk 0, so they're from an older emission.
+        let mut bad = build_chunk(2, 1, b"bb");
+        bad[3] = 0;
+        let r = a.add_chunk(key(1, 1), &bad, 5, now);
+        assert_eq!(r.dropped, 0);
+        assert_eq!(rejected(r), Reject::Envelope(EnvelopeError::BadMagic));
+        let r = a.add_chunk(key(1, 1), &build_chunk(MAX_TOTAL_CHUNKS + 1, 1, b"x"), 5, now);
+        assert_eq!(r.dropped, 0);
+        assert_eq!(rejected(r), Reject::TooLarge);
+
+        assert_eq!(complete(a.add_chunk(key(1, 1), &build_chunk(2, 1, b"bb"), 11, now)), b"aabb");
     }
 
     #[test]
