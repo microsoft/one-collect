@@ -700,14 +700,14 @@ pub(crate) fn default_export_settings() -> ExportSettings {
 
 pub(crate) struct OSExportSettings {
     process_fs: bool,
-    bpf_symbols: bool,
+    dynamic_kernel_symbols: bool,
 }
 
 impl OSExportSettings {
     pub(crate) fn new() -> Self {
         Self {
             process_fs: true,
-            bpf_symbols: false,
+            dynamic_kernel_symbols: false,
         }
     }
 }
@@ -715,10 +715,11 @@ impl OSExportSettings {
 pub trait ExportSettingsLinuxExt {
     fn without_process_fs(self) -> Self;
 
-    /// Resolves samples in BPF programs by tracking their load and unload
-    /// lifetimes. This snapshots loaded BPF programs, observes BPF activity
-    /// system wide and emits mapping unload events.
-    fn with_bpf_symbols(self) -> Self;
+    /// Resolves samples in dynamic kernel code, such as BPF programs, by
+    /// tracking their load and unload lifetimes. This snapshots loaded BPF
+    /// programs, observes dynamic kernel code system wide and emits mapping
+    /// unload events.
+    fn with_dynamic_kernel_symbols(self) -> Self;
 }
 
 impl ExportSettingsLinuxExt for ExportSettings {
@@ -728,9 +729,9 @@ impl ExportSettingsLinuxExt for ExportSettings {
         clone
     }
 
-    fn with_bpf_symbols(self) -> Self {
+    fn with_dynamic_kernel_symbols(self) -> Self {
         let mut clone = self;
-        clone.os.bpf_symbols = true;
+        clone.os.dynamic_kernel_symbols = true;
         clone
     }
 }
@@ -847,7 +848,7 @@ pub(crate) struct OSExportMachine {
     dev_nodes: ExportDevNodeLookup,
     va_offsets: HashMap<ExportDevNode, u64>,
     path_buf: Writable<PathBuf>,
-    bpf_symbols: bool,
+    dynamic_kernel_symbols_enabled: bool,
     ksymbol_coverage_start: u64,
 }
 
@@ -858,7 +859,7 @@ impl OSExportMachine {
             dev_nodes: ExportDevNodeLookup::new(),
             va_offsets: HashMap::new(),
             path_buf: Writable::new(PathBuf::new()),
-            bpf_symbols: true,
+            dynamic_kernel_symbols_enabled: true,
             ksymbol_coverage_start: 0,
         }
     }
@@ -926,7 +927,7 @@ impl OSExportMachine {
         let soft_page_faults = machine.settings.soft_page_faults;
         let hard_page_faults = machine.settings.hard_page_faults;
         let events = machine.settings.events.take();
-        machine.os.bpf_symbols = machine.settings.os.bpf_symbols;
+        machine.os.dynamic_kernel_symbols_enabled = machine.settings.os.dynamic_kernel_symbols;
 
         let callstack_reader = match machine.settings.callstack_helper.take() {
             Some(callstack_helper) => { callstack_helper.to_reader() },
@@ -1664,7 +1665,7 @@ impl ExportMachineOSHooks for ExportMachine {
             let mut end = kernel_symbols.end();
             let name = kernel_symbols.name();
 
-            if !self.os.bpf_symbols &&
+            if !self.os.dynamic_kernel_symbols_enabled &&
                 name.starts_with(BPF_MODULE) {
                 continue;
             }
@@ -2040,11 +2041,11 @@ impl ExportBuilderHelp for RingBufSessionBuilder {
             .with_comm_records()
             .with_task_records();
 
-        if settings.os.bpf_symbols {
+        if settings.os.dynamic_kernel_symbols {
             if ksymbol_records_supported() {
                 kernel = kernel.with_ksymbol_records();
             } else {
-                warn!("BPF symbols were requested, but KSYMBOL records are not supported");
+                warn!("Dynamic kernel symbols were requested, but KSYMBOL records are not supported");
             }
         }
 
@@ -2126,9 +2127,9 @@ impl UniversalExporterOSHooks for UniversalExporter {
         _name: &str,
         until: impl Fn() -> bool + Send + 'static) -> anyhow::Result<Writable<ExportMachine>> {
         let mut settings = self.settings()?;
-        // Universal exports always track BPF symbol lifetimes.
-        settings.os.bpf_symbols = true;
-        let bpf_symbols = settings.os.bpf_symbols;
+        // Universal exports always track dynamic kernel symbol lifetimes.
+        settings.os.dynamic_kernel_symbols = true;
+        let dynamic_kernel_symbols = settings.os.dynamic_kernel_symbols;
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) as usize };
 
@@ -2167,13 +2168,13 @@ impl UniversalExporterOSHooks for UniversalExporter {
             std::thread::scope(|scope| -> anyhow::Result<()> {
                 let cancellation = BpfSnapshotCancellation(&cancelled);
                 let coverage_start = session.ksymbol_coverage_start();
-                let system_wide_ksymbols = bpf_symbols &&
+                let system_wide_ksymbols = dynamic_kernel_symbols &&
                     session.has_system_wide_ksymbols() && coverage_start.is_some();
-                let lifecycle_missing = bpf_symbols && !system_wide_ksymbols &&
+                let lifecycle_missing = dynamic_kernel_symbols && !system_wide_ksymbols &&
                     ksymbol_records_supported();
                 {
                     let mut machine = exporter.borrow_mut();
-                    machine.os.bpf_symbols = bpf_symbols && !lifecycle_missing;
+                    machine.os.dynamic_kernel_symbols_enabled = dynamic_kernel_symbols && !lifecycle_missing;
                     machine.os.ksymbol_coverage_start = coverage_start.unwrap_or(0);
                 }
                 /* Capture environment while perf rings are being consumed. */
@@ -2499,7 +2500,7 @@ mod tests {
     fn direct_exporter_withholds_final_bpf_names_unless_opted_in() {
         for (settings, expected) in [
             (ExportSettings::new(CallstackHelper::new()), None),
-            (ExportSettings::new(CallstackHelper::new()).with_bpf_symbols(),
+            (ExportSettings::new(CallstackHelper::new()).with_dynamic_kernel_symbols(),
                 Some("[bpf] final".to_string())),
         ] {
             let mut session = PerfSession::new(Box::new(LostDataSource::new(Vec::new())));
@@ -2666,7 +2667,7 @@ mod tests {
     #[test]
     fn missing_system_wide_lifecycle_does_not_backdate_reused_bpf_address() {
         let mut machine = kernel_test_machine();
-        machine.os.bpf_symbols = false;
+        machine.os.dynamic_kernel_symbols_enabled = false;
         snapshot_bpf_programs(&mut machine, vec![LoadedBpfFunction {
             time: 3 * SEC, start: BPF_X, len: 64,
             name: "bpf_prog_replacement".to_string(),
@@ -3278,7 +3279,7 @@ mod tests {
         assert!(kernel.ksymbol_only().is_none());
 
         let mut opted_in = RingBufSessionBuilder::new()
-            .with_exporter_events(&ExportSettings::default().with_bpf_symbols());
+            .with_exporter_events(&ExportSettings::default().with_dynamic_kernel_symbols());
         let kernel = opted_in.take_kernel_events().unwrap();
         assert_eq!(ksymbol_records_supported(), kernel.ksymbol_only().is_some());
     }

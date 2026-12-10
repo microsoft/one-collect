@@ -690,8 +690,8 @@ impl RingBufDataSource {
         if let Err(err) = add(ring_bufs) {
             Self::remove_new_bufs(ring_bufs, &before);
             /* Task-scoped records can miss unloads performed by other tasks. */
-            warn!("Unable to observe kernel dynamic symbols system wide ({}); \
-                BPF symbols may be unknown", err);
+            warn!("Unable to observe dynamic kernel symbols system wide ({}); \
+                dynamic kernel symbols may be unknown", err);
             return false;
         }
 
@@ -708,8 +708,8 @@ impl RingBufDataSource {
             return false;
         }
 
-        warn!("Closing optional kernel dynamic symbol descriptors to make room for {}; \
-            BPF symbols may be unknown", required);
+        warn!("Closing optional dynamic kernel symbol descriptors to make room for {}; \
+            dynamic kernel symbols may be unknown", required);
         for id in ksymbol_buf_ids.drain() {
             if let Some(buf) = ring_bufs.get_mut(&id) {
                 if let Some(fd) = buf.fd.take() {

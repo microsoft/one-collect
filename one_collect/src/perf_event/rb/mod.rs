@@ -595,7 +595,7 @@ impl RingBufBuilder<Kernel> {
     }
 
     /*
-     * Returns a ring buffer producing only kernel dynamic symbol records with
+     * Returns a ring buffer producing only dynamic kernel symbol records with
      * the same record layout, or None if those records were not requested.
      * Used to observe code loaded by tasks outside of a PID filtered set.
      */
