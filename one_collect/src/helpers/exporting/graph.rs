@@ -9,7 +9,7 @@ use tracing::{debug, info, enabled, Level};
 use crate::intern::InternedStrings;
 use crate::helpers::exporting::{*};
 
-use super::kernel_dynamic::KernelDynamicRangeIndex;
+use super::dynamic_kernel_symbols::DynamicKernelRangeIndex;
 use super::process::MetricValue;
 
 #[derive(Default, Hash, Eq, PartialEq)]
@@ -317,7 +317,7 @@ impl ExportGraph {
             (min.min(time), max.max(time))
         });
         let between_samples = |time| min < time && time <= max;
-        KernelDynamicRangeIndex::make_ranges(
+        DynamicKernelRangeIndex::make_ranges(
             process.mapping_unloads().iter()
                 .filter(|unload| between_samples(unload.time()))
                 .map(|unload| (unload.start(), unload.end()))
@@ -339,7 +339,7 @@ impl ExportGraph {
         }
         
         let mut callstack_id_to_node: HashMap<usize, usize> = HashMap::new();
-        let dynamic_ranges = exporter.kernel_dynamic_symbols().range_index();
+        let dynamic_ranges = exporter.dynamic_kernel_symbols().range_index();
         let timed_mapping_ranges = OnceCell::new();
 
         let default_converter = DefaultExportGraphMetricValueConverter::default();
@@ -373,7 +373,7 @@ impl ExportGraph {
 
                     let time_scoped = self.frames.iter().any(|ip| {
                         dynamic_ranges.any_contains(*ip) ||
-                            KernelDynamicRangeIndex::contains(
+                            DynamicKernelRangeIndex::contains(
                                 timed_mapping_ranges.get_or_init(|| {
                                     // Fallback mappings can extend beyond the unload that
                                     // caused them, so their full ranges are time-sensitive.
@@ -530,10 +530,10 @@ mod tests {
         }
         let ranges = ExportGraph::mapping_transition_ranges(process, cpu);
         for address in [200, 300, 600, 700] {
-            assert!(KernelDynamicRangeIndex::contains(&ranges, address), "{address}");
+            assert!(DynamicKernelRangeIndex::contains(&ranges, address), "{address}");
         }
         for address in [100, 400, 500, 800] {
-            assert!(!KernelDynamicRangeIndex::contains(&ranges, address), "{address}");
+            assert!(!DynamicKernelRangeIndex::contains(&ranges, address), "{address}");
         }
     }
 

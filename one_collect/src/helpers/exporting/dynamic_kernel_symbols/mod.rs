@@ -1,25 +1,38 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Time-scoped tracking of kernel dynamic symbols.
+//! Time-scoped tracking of dynamic kernel symbols.
 //!
-//! Kernel dynamic code (BPF JIT images, BPF trampolines and dispatchers)
+//! Dynamic kernel code (BPF JIT images, BPF trampolines and dispatchers)
 //! can be registered and unregistered while a trace is being recorded.
 //! `/proc/kallsyms` only describes what is loaded when it is read, which
 //! for exports is after recording stops. Code that was unloaded before then
 //! would otherwise be unknown, or worse, attributed to whichever symbol
 //! happened to precede it in kallsyms at finalization time.
 //!
-//! [`KernelDynamicSymbols`] records each registration as a generation with
+//! [`DynamicKernelSymbols`] records each registration as a generation with
 //! an exact extent and a `[load, unload)` lifetime so that samples can be
 //! resolved against the code that was actually present when they were taken.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// The kind of kernel dynamic code a symbol describes.
+#[cfg(target_os = "linux")]
+pub(crate) mod names;
+mod ranges;
+pub(crate) use ranges::DynamicKernelRangeIndex;
+#[cfg(target_os = "linux")]
+mod pending;
+#[cfg(target_os = "linux")]
+pub(crate) use pending::{DynamicKernelSymbolQueue, PendingDynamicKernelSymbol};
+#[cfg(target_os = "linux")]
+mod samples;
+#[cfg(target_os = "linux")]
+pub(crate) use samples::{count_ambiguous_dynamic_kernel_addresses, DynamicKernelSampleIndex};
+
+/// The kind of dynamic kernel code a symbol describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KernelDynamicSymbolKind {
+pub enum DynamicKernelSymbolKind {
     /// A JIT compiled BPF program (or subprogram).
     Bpf,
     /// Out-of-line kernel code such as BPF trampolines and dispatchers.
@@ -28,7 +41,7 @@ pub enum KernelDynamicSymbolKind {
     Other(u16),
 }
 
-impl KernelDynamicSymbolKind {
+impl DynamicKernelSymbolKind {
     /// Converts a `PERF_RECORD_KSYMBOL` `ksym_type` value.
     pub fn from_ksym_type(ksym_type: u16) -> Self {
         match ksym_type {
@@ -39,13 +52,13 @@ impl KernelDynamicSymbolKind {
     }
 }
 
-/// A single lifetime (generation) of a kernel dynamic symbol.
+/// A single lifetime (generation) of a dynamic kernel symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KernelDynamicSymbol {
+pub struct DynamicKernelSymbol {
     start: u64,
     len: u64,
     name_id: usize,
-    kind: KernelDynamicSymbolKind,
+    kind: DynamicKernelSymbolKind,
     load_time: u64,
     unload_time: Option<u64>,
     load_observed: bool,
@@ -53,7 +66,7 @@ pub struct KernelDynamicSymbol {
     observed_load_bound: Option<u64>,
 }
 
-impl KernelDynamicSymbol {
+impl DynamicKernelSymbol {
     /// First address of the symbol.
     pub fn start(&self) -> u64 { self.start }
 
@@ -68,7 +81,7 @@ impl KernelDynamicSymbol {
 
     pub fn name_id(&self) -> usize { self.name_id }
 
-    pub fn kind(&self) -> KernelDynamicSymbolKind { self.kind }
+    pub fn kind(&self) -> DynamicKernelSymbolKind { self.kind }
 
     /// Time the symbol became valid. Symbols that were already loaded when
     /// tracking began (or whose registration was not observed) use the
@@ -103,10 +116,10 @@ impl KernelDynamicSymbol {
     }
 }
 
-/// Diagnostic counters describing how kernel dynamic symbol records were
+/// Diagnostic counters describing how dynamic kernel symbol records were
 /// interpreted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KernelDynamicSymbolStats {
+pub struct DynamicKernelSymbolStats {
     /// Register records accepted.
     pub registers: u64,
     /// Unregister records that closed an observed registration.
@@ -142,7 +155,7 @@ struct SnapshotSymbol {
     time: u64,
     start: u64,
     len: u64,
-    kind: KernelDynamicSymbolKind,
+    kind: DynamicKernelSymbolKind,
     name_id: usize,
     name_is_exact: bool,
     tag_is_known: bool,
@@ -150,9 +163,9 @@ struct SnapshotSymbol {
 
 #[derive(Clone)]
 struct SnapshotBaseline {
-    symbols: Vec<KernelDynamicSymbol>,
+    symbols: Vec<DynamicKernelSymbol>,
     open: BTreeMap<u64, usize>,
-    stats: KernelDynamicSymbolStats,
+    stats: DynamicKernelSymbolStats,
     invalid_snapshot_count: u64,
 }
 
@@ -161,15 +174,15 @@ struct LifecycleRecord {
     time: u64,
     address: u64,
     len: u64,
-    kind: KernelDynamicSymbolKind,
+    kind: DynamicKernelSymbolKind,
     name_id: usize,
     unregister: bool,
 }
 
-/// Time-scoped store of kernel dynamic symbols.
+/// Time-scoped store of dynamic kernel symbols.
 #[derive(Default)]
-pub struct KernelDynamicSymbols {
-    symbols: Vec<KernelDynamicSymbol>,
+pub struct DynamicKernelSymbols {
+    symbols: Vec<DynamicKernelSymbol>,
     open: BTreeMap<u64, usize>,
     snapshots: Vec<SnapshotSymbol>,
     snapshot_history: Vec<SnapshotSymbol>,
@@ -179,8 +192,8 @@ pub struct KernelDynamicSymbols {
     records_since_snapshot: Vec<LifecycleRecord>,
     snapshot_records_pending: bool,
     uncertain_ranges: HashSet<(u64, u64)>,
-    range_index: OnceCell<KernelDynamicRangeIndex>,
-    stats: KernelDynamicSymbolStats,
+    range_index: OnceCell<DynamicKernelRangeIndex>,
+    stats: DynamicKernelSymbolStats,
     invalid_snapshot_count: u64,
     /* (start, index) of every generation, for overlap queries. */
     by_start: BTreeSet<(u64, usize)>,
@@ -188,75 +201,24 @@ pub struct KernelDynamicSymbols {
     max_len: u64,
 }
 
-pub(crate) struct KernelDynamicRangeIndex {
-    /* Each tuple is (start, end, maximum end through this entry). */
-    ranges: Vec<(u64, u64, u64)>,
-    open: Vec<(u64, u64, u64)>,
-}
-
-impl KernelDynamicRangeIndex {
-    pub(crate) fn make_ranges(extents: impl Iterator<Item = (u64, u64)>) -> Vec<(u64, u64, u64)> {
-        let mut ranges: Vec<_> = extents.map(|(start, end)| (start, end, 0)).collect();
-        ranges.sort_unstable_by_key(|range| range.0);
-        let mut max_end = 0;
-        for range in &mut ranges {
-            max_end = max_end.max(range.1);
-            range.2 = max_end;
-        }
-        ranges
-    }
-
-    pub(crate) fn contains(ranges: &[(u64, u64, u64)], address: u64) -> bool {
-        let end = ranges.partition_point(|range| range.0 <= address);
-        end != 0 && ranges[end - 1].2 >= address
-    }
-
-    pub(crate) fn any_contains(&self, address: u64) -> bool {
-        Self::contains(&self.ranges, address)
-    }
-
-    pub(crate) fn open_contains(&self, address: u64) -> bool {
-        Self::contains(&self.open, address)
-    }
-
-    pub(crate) fn clip_end(&self, start: u64, end: u64) -> u64 {
-        let split = self.ranges.partition_point(|range| range.0 <= start);
-        let mut end = match self.ranges.get(split) {
-            Some(range) if range.0 <= end => range.0 - 1,
-            _ => end,
-        };
-        let mut i = split;
-        while i != 0 && self.ranges[i - 1].2 >= start {
-            i -= 1;
-            if self.ranges[i].1 >= start {
-                end = end.min(self.ranges[i].1);
-            }
-        }
-        end
-    }
-}
-
-impl KernelDynamicSymbols {
+impl DynamicKernelSymbols {
     pub fn new() -> Self { Self::default() }
 
     pub fn is_empty(&self) -> bool { self.symbols.is_empty() }
 
     /// All generations in the order they were recorded.
-    pub fn symbols(&self) -> &[KernelDynamicSymbol] { &self.symbols }
+    pub fn symbols(&self) -> &[DynamicKernelSymbol] { &self.symbols }
 
-    pub fn stats(&self) -> &KernelDynamicSymbolStats { &self.stats }
+    pub fn stats(&self) -> &DynamicKernelSymbolStats { &self.stats }
 
-    pub(crate) fn range_index(&self) -> &KernelDynamicRangeIndex {
-        self.range_index.get_or_init(|| KernelDynamicRangeIndex {
-            ranges: KernelDynamicRangeIndex::make_ranges(
-                self.symbols.iter().map(|symbol| (symbol.start(), symbol.end()))
-                    .chain(self.uncertain_ranges.iter().copied())),
-            open: KernelDynamicRangeIndex::make_ranges(
-                self.open.values().map(|index| {
-                    let symbol = &self.symbols[*index];
-                    (symbol.start(), symbol.end())
-                })),
-        })
+    pub(crate) fn range_index(&self) -> &DynamicKernelRangeIndex {
+        self.range_index.get_or_init(|| DynamicKernelRangeIndex::new(
+            self.symbols.iter().map(|symbol| (symbol.start(), symbol.end()))
+                .chain(self.uncertain_ranges.iter().copied()),
+            self.open.values().map(|index| {
+                let symbol = &self.symbols[*index];
+                (symbol.start(), symbol.end())
+            })))
     }
 
     pub(crate) fn mask_uncertain_range(&mut self, start: u64, len: u64) {
@@ -280,11 +242,11 @@ impl KernelDynamicSymbols {
         self.records_since_snapshot.clear();
         self.snapshot_records_pending = false;
         self.range_index.take();
-        self.stats = KernelDynamicSymbolStats::default();
+        self.stats = DynamicKernelSymbolStats::default();
         self.stats.invalid = self.invalid_snapshot_count;
     }
 
-    pub(crate) fn stats_mut(&mut self) -> &mut KernelDynamicSymbolStats { &mut self.stats }
+    pub(crate) fn stats_mut(&mut self) -> &mut DynamicKernelSymbolStats { &mut self.stats }
 
     fn valid_extent(
         address: u64,
@@ -292,7 +254,7 @@ impl KernelDynamicSymbols {
         len != 0 && address.checked_add(len).is_some()
     }
 
-    fn push_symbol(&mut self, symbol: KernelDynamicSymbol) {
+    fn push_symbol(&mut self, symbol: DynamicKernelSymbol) {
         self.max_len = self.max_len.max(symbol.len);
         self.by_start.insert((symbol.start, self.symbols.len()));
         self.symbols.push(symbol);
@@ -325,7 +287,7 @@ impl KernelDynamicSymbols {
     }
 
     pub(crate) fn has_open_identity(
-        &self, address: u64, len: u64, kind: KernelDynamicSymbolKind, name_id: usize) -> bool {
+        &self, address: u64, len: u64, kind: DynamicKernelSymbolKind, name_id: usize) -> bool {
         self.open.get(&address).is_some_and(|index| {
             let symbol = &self.symbols[*index];
             symbol.len == len && symbol.kind == kind && symbol.name_id == name_id
@@ -348,7 +310,7 @@ impl KernelDynamicSymbols {
         time: u64,
         address: u64,
         len: u64,
-        kind: KernelDynamicSymbolKind,
+        kind: DynamicKernelSymbolKind,
         name_id: usize) {
         if self.snapshot_baseline.is_some() {
             self.records_since_snapshot.push(LifecycleRecord {
@@ -392,7 +354,7 @@ impl KernelDynamicSymbols {
         self.open.insert(address, self.symbols.len());
 
         self.push_symbol(
-            KernelDynamicSymbol {
+            DynamicKernelSymbol {
                 start: address,
                 len,
                 name_id,
@@ -414,7 +376,7 @@ impl KernelDynamicSymbols {
         time: u64,
         address: u64,
         len: u64,
-        kind: KernelDynamicSymbolKind,
+        kind: DynamicKernelSymbolKind,
         name_id: usize) {
         if self.snapshot_baseline.is_some() {
             self.records_since_snapshot.push(LifecycleRecord {
@@ -493,7 +455,7 @@ impl KernelDynamicSymbols {
         }
 
         self.push_symbol(
-            KernelDynamicSymbol {
+            DynamicKernelSymbol {
                 start: address,
                 len,
                 name_id,
@@ -517,7 +479,7 @@ impl KernelDynamicSymbols {
         time: u64,
         address: u64,
         len: u64,
-        kind: KernelDynamicSymbolKind,
+        kind: DynamicKernelSymbolKind,
         name_id: usize) {
         self.add_snapshot_with_name_certainty(time, address, len, kind, name_id, true, true);
     }
@@ -527,7 +489,7 @@ impl KernelDynamicSymbols {
         time: u64,
         address: u64,
         len: u64,
-        kind: KernelDynamicSymbolKind,
+        kind: DynamicKernelSymbolKind,
         name_id: usize,
         name_is_exact: bool,
         tag_is_known: bool) {
@@ -612,7 +574,7 @@ impl KernelDynamicSymbols {
             let unnamed_inferred_generations: Vec<_> = overlap.iter()
                 .map(|index| &self.symbols[*index])
                 .filter(|candidate| {
-                    if candidate.load_observed || candidate.kind != KernelDynamicSymbolKind::Bpf ||
+                    if candidate.load_observed || candidate.kind != DynamicKernelSymbolKind::Bpf ||
                         candidate.start != snapshot.start || candidate.len != snapshot.len ||
                         !candidate.is_live_at(snapshot.time) || !unknown_bpf_name(candidate.name_id) {
                         return false;
@@ -640,20 +602,20 @@ impl KernelDynamicSymbols {
                 })
                 .cloned()
                 .collect();
-            let unnamed_observed_generation = |symbol: &KernelDynamicSymbol| {
-                symbol.kind == KernelDynamicSymbolKind::Bpf &&
+            let unnamed_observed_generation = |symbol: &DynamicKernelSymbol| {
+                symbol.kind == DynamicKernelSymbolKind::Bpf &&
                     symbol.load_time <= snapshot.time &&
                     symbol.observed_unload_time.is_some_and(|unload| snapshot.time < unload) &&
                     unknown_bpf_name(symbol.name_id) &&
                     (symbol.load_observed || unnamed_inferred_generations.contains(symbol))
             };
-            let matches_snapshot = |symbol: &KernelDynamicSymbol| {
+            let matches_snapshot = |symbol: &DynamicKernelSymbol| {
                 symbol.start == snapshot.start &&
                     symbol.len == snapshot.len &&
                     symbol.kind == snapshot.kind &&
                     (symbol.name_id == snapshot.name_id ||
                      unnamed_observed_generation(symbol) ||
-                     (!snapshot.name_is_exact && snapshot.kind == KernelDynamicSymbolKind::Bpf &&
+                     (!snapshot.name_is_exact && snapshot.kind == DynamicKernelSymbolKind::Bpf &&
                       !unknown_bpf_name(symbol.name_id) &&
                       (!snapshot.tag_is_known || same_bpf_tag(symbol.name_id, snapshot.name_id))))
             };
@@ -748,7 +710,7 @@ impl KernelDynamicSymbols {
                     load_time = load_time.max(unload);
                 }
 
-                let unnamed_at_unregister = snapshot.kind == KernelDynamicSymbolKind::Bpf &&
+                let unnamed_at_unregister = snapshot.kind == DynamicKernelSymbolKind::Bpf &&
                     symbol.kind == snapshot.kind &&
                     symbol.start == snapshot.start &&
                     symbol.len == snapshot.len &&
@@ -806,7 +768,7 @@ impl KernelDynamicSymbols {
             }
 
             let snapshot_name_id = if !snapshot.name_is_exact &&
-                snapshot.kind == KernelDynamicSymbolKind::Bpf && snapshot.tag_is_known {
+                snapshot.kind == DynamicKernelSymbolKind::Bpf && snapshot.tag_is_known {
                 let mut names = HashSet::new();
                 for index in self.overlapping(snapshot.start, end_exclusive) {
                     let symbol = &self.symbols[index];
@@ -838,7 +800,7 @@ impl KernelDynamicSymbols {
 
             self.snapshot_observations.push((self.symbols.len(), snapshot.time));
             self.push_symbol(
-                KernelDynamicSymbol {
+                DynamicKernelSymbol {
                     start: snapshot.start,
                     len: snapshot.len,
                     name_id: snapshot_name_id,
@@ -858,7 +820,7 @@ impl KernelDynamicSymbols {
     pub fn find(
         &self,
         address: u64,
-        time: u64) -> Option<&KernelDynamicSymbol> {
+        time: u64) -> Option<&DynamicKernelSymbol> {
         self.symbols
             .iter()
             .filter(|symbol| symbol.contains(address) && symbol.is_live_at(time))
@@ -899,7 +861,7 @@ mod tests {
     const X: u64 = 0xffffffffc0000000;
     const SEC: u64 = 1_000_000_000;
 
-    fn names(symbols: &KernelDynamicSymbols, address: u64, time: u64) -> Option<usize> {
+    fn names(symbols: &DynamicKernelSymbols, address: u64, time: u64) -> Option<usize> {
         symbols.find(address, time).map(|symbol| symbol.name_id())
     }
 
@@ -907,9 +869,9 @@ mod tests {
     fn overlap_index_matches_linear_scan() {
         let mut seed = 0xdead_beef_cafe_f00du64;
         let mut rand = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
-        let kinds = [KernelDynamicSymbolKind::Bpf, KernelDynamicSymbolKind::OutOfLine];
+        let kinds = [DynamicKernelSymbolKind::Bpf, DynamicKernelSymbolKind::OutOfLine];
         for _ in 0..500 {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             let mut time = 0;
             for step in 0..rand(50) {
                 time += rand(3);
@@ -941,8 +903,8 @@ mod tests {
 
     #[test]
     fn address_reuse_is_time_scoped() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
@@ -969,8 +931,8 @@ mod tests {
 
     #[test]
     fn unload_without_register_is_valid_until_unload() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.unregister(5 * SEC, X, 64, bpf, 7);
 
@@ -983,8 +945,8 @@ mod tests {
 
     #[test]
     fn unmatched_unregister_starts_after_prior_occupant() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
@@ -998,8 +960,8 @@ mod tests {
 
     #[test]
     fn unmatched_unregister_closes_overlapping_open_generation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(4 * SEC, X + 128, 64, bpf, 2);
 
@@ -1012,8 +974,8 @@ mod tests {
 
     #[test]
     fn register_over_open_generation_closes_it() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.register(SEC, X, 256, bpf, 1);
         /* Unregister of the first program was lost */
@@ -1029,8 +991,8 @@ mod tests {
 
     #[test]
     fn duplicates_and_invalid_records_are_ignored() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.register(SEC, X, 64, bpf, 1);
         symbols.register(SEC, X, 64, bpf, 1);
@@ -1048,9 +1010,9 @@ mod tests {
 
     #[test]
     fn duplicate_lifecycle_records_require_matching_kind() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let out_of_line = KernelDynamicSymbolKind::OutOfLine;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let out_of_line = DynamicKernelSymbolKind::OutOfLine;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.register(10, X, 64, out_of_line, 1);
 
@@ -1069,9 +1031,9 @@ mod tests {
 
     #[test]
     fn historical_unregister_duplicate_requires_matching_kind() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let out_of_line = KernelDynamicSymbolKind::OutOfLine;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let out_of_line = DynamicKernelSymbolKind::OutOfLine;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, out_of_line, 1);
 
@@ -1085,8 +1047,8 @@ mod tests {
 
     #[test]
     fn replay_preserves_invalid_snapshot_count() {
-        let mut symbols = KernelDynamicSymbols::new();
-        symbols.add_snapshot(SEC, X, 0, KernelDynamicSymbolKind::Bpf, 1);
+        let mut symbols = DynamicKernelSymbols::new();
+        symbols.add_snapshot(SEC, X, 0, DynamicKernelSymbolKind::Bpf, 1);
         assert_eq!(1, symbols.stats().invalid);
 
         symbols.reset_for_replay();
@@ -1096,8 +1058,8 @@ mod tests {
 
     #[test]
     fn clip_end_stops_at_dynamic_code() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.register(SEC, X, 64, bpf, 1);
         symbols.unregister(2 * SEC, X, 64, bpf, 1);
@@ -1112,8 +1074,8 @@ mod tests {
 
     #[test]
     fn range_queries_handle_overlaps_and_uncertain_ranges() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(2 * SEC, X, 256, bpf, 1);
         symbols.register(3 * SEC, X + 128, 64, bpf, 2);
@@ -1145,8 +1107,8 @@ mod tests {
 
     #[test]
     fn range_index_updates_after_lifecycle_and_snapshot_changes() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         assert!(!symbols.range_index().any_contains(X));
         symbols.register(10, X, 64, bpf, 1);
         assert!(symbols.range_index().open_contains(X));
@@ -1160,8 +1122,8 @@ mod tests {
 
     #[test]
     fn snapshot_without_records_stays_open() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         symbols.add_snapshot(SEC, X, 64, bpf, 1);
         symbols.apply_snapshots();
@@ -1174,8 +1136,8 @@ mod tests {
 
     #[test]
     fn snapshot_matching_later_registration_does_not_backdate_across_unload() {
-        let mut symbols = KernelDynamicSymbols::new();
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
         symbols.register(1, X, 64, bpf, 1);
         symbols.unregister(5, X, 64, bpf, 1);
         symbols.register(30, X, 64, bpf, 2);
@@ -1193,8 +1155,8 @@ mod tests {
 
     #[test]
     fn snapshot_bounded_by_surrounding_generations() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         /* Unloaded before the snapshot; a register for 2 was never seen */
         symbols.unregister(SEC, X, 64, bpf, 9);
@@ -1213,8 +1175,8 @@ mod tests {
 
     #[test]
     fn snapshot_described_by_records_is_ignored() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
 
         /* Loaded before tracking, unloaded during it */
         symbols.unregister(4 * SEC, X, 64, bpf, 1);
@@ -1231,8 +1193,8 @@ mod tests {
 
     #[test]
     fn snapshot_reconciles_conflicting_generation_and_lost_register() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(4 * SEC, X + 128, 64, bpf, 2);
         symbols.add_snapshot(2 * SEC, X + 128, 64, bpf, 2);
@@ -1247,8 +1209,8 @@ mod tests {
 
     #[test]
     fn snapshot_closes_conflicting_open_generation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(SEC, X, 64, bpf, 1);
         symbols.add_snapshot(2 * SEC, X, 64, bpf, 2);
         symbols.apply_snapshots();
@@ -1260,8 +1222,8 @@ mod tests {
 
     #[test]
     fn tied_snapshot_does_not_retire_distinct_replacement() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 64, bpf, 2);
@@ -1276,8 +1238,8 @@ mod tests {
 
     #[test]
     fn tied_snapshot_outside_later_unloaded_replacement_keeps_lifetime() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 32, bpf, 2);
@@ -1292,8 +1254,8 @@ mod tests {
 
     #[test]
     fn unregister_after_tied_implicit_retire_is_observed() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.register(40, X + 32, 64, bpf, 2);
         symbols.unregister(40, X, 64, bpf, 1);
@@ -1307,8 +1269,8 @@ mod tests {
 
     #[test]
     fn tied_snapshot_does_not_name_nameless_replacement() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 64, bpf, 3);
@@ -1322,8 +1284,8 @@ mod tests {
 
     #[test]
     fn tied_synthesized_snapshot_uses_recorded_generation_name() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.add_snapshot_with_name_certainty(20, X, 64, bpf, 2, false, true);
@@ -1334,8 +1296,8 @@ mod tests {
 
     #[test]
     fn snapshot_preserves_mismatched_unregister_at_same_address() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(SEC, X, 256, bpf, 1);
         symbols.unregister(4 * SEC, X, 64, bpf, 2);
         symbols.add_snapshot(2 * SEC, X, 64, bpf, 2);
@@ -1348,8 +1310,8 @@ mod tests {
 
     #[test]
     fn snapshot_preserves_later_unmatched_unregister_and_unknown_transition() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.unregister(40, X + 16, 32, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
         symbols.add_snapshot(30, X, 64, bpf, 1);
@@ -1367,8 +1329,8 @@ mod tests {
 
     #[test]
     fn snapshot_preserves_later_unregister_when_generation_already_described() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(40, X + 16, 32, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1382,9 +1344,9 @@ mod tests {
 
     #[test]
     fn snapshot_keeps_recorded_lifetime_before_later_unmatched_unregister() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for (offset, len) in [(0, 64), (0, 32), (16, 32)] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             symbols.register(10, X, 64, bpf, 1);
             symbols.unregister(40, X, 64, bpf, 1);
             symbols.unregister(50, X + offset, len, bpf, 2);
@@ -1402,8 +1364,8 @@ mod tests {
 
     #[test]
     fn implicit_retirement_does_not_bound_a_later_unmatched_generation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(50, X, 32, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1417,8 +1379,8 @@ mod tests {
 
     #[test]
     fn snapshot_preserves_observed_conflicting_generation_before_snapshot() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 2);
         symbols.unregister(40, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1432,8 +1394,8 @@ mod tests {
 
     #[test]
     fn snapshot_still_uses_observed_later_registration_as_boundary() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(30, X, 64, bpf, 2);
         symbols.unregister(40, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
@@ -1446,8 +1408,8 @@ mod tests {
 
     #[test]
     fn snapshot_after_conflict_can_match_preserved_unregister() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.unregister(40, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
         symbols.add_snapshot(35, X, 64, bpf, 2);
@@ -1462,9 +1424,9 @@ mod tests {
 
     #[test]
     fn later_snapshot_starts_after_preserved_unregister() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             symbols.unregister(40, X + 16, 32, bpf, 2);
             symbols.add_snapshot(25, X, 64, bpf, 1);
             if separate_passes {
@@ -1483,9 +1445,9 @@ mod tests {
 
     #[test]
     fn conflicting_snapshots_keep_earlier_observations() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             symbols.unregister(40, X, 64, bpf, 2);
             symbols.add_snapshot(20, X, 64, bpf, 2);
             symbols.add_snapshot(22, X, 64, bpf, 2);
@@ -1507,10 +1469,10 @@ mod tests {
 
     #[test]
     fn conflicting_snapshot_only_generations_leave_unobserved_gap_unknown() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
             for (offset, len) in [(0, 64), (16, 32)] {
-                let mut symbols = KernelDynamicSymbols::new();
+                let mut symbols = DynamicKernelSymbols::new();
                 symbols.add_snapshot(20, X, 64, bpf, 1);
                 symbols.add_snapshot(23, X, 64, bpf, 1);
                 if separate_passes {
@@ -1531,9 +1493,9 @@ mod tests {
 
     #[test]
     fn incremental_older_snapshot_preserves_later_observation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for (offset, len) in [(0, 64), (16, 32)] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             symbols.add_snapshot(30, X + offset, len, bpf, 2);
             symbols.apply_snapshots();
             symbols.add_snapshot(20, X, 64, bpf, 1);
@@ -1549,8 +1511,8 @@ mod tests {
 
     #[test]
     fn incremental_snapshot_replay_preserves_later_records_and_invalid_counts() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.add_snapshot(30, X, 64, bpf, 2);
         symbols.apply_snapshots();
         symbols.register(35, X, 64, bpf, 3);
@@ -1573,11 +1535,11 @@ mod tests {
 
     #[test]
     fn post_snapshot_records_reconcile_without_new_valid_snapshots() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for observed_register in [false, true] {
             for invalid_snapshot in [false, true] {
-                let mut ordered = KernelDynamicSymbols::new();
-                let mut incremental = KernelDynamicSymbols::new();
+                let mut ordered = DynamicKernelSymbols::new();
+                let mut incremental = DynamicKernelSymbols::new();
                 ordered.add_snapshot(20, X, 64, bpf, 1);
                 incremental.add_snapshot(20, X, 64, bpf, 1);
                 incremental.apply_snapshots();
@@ -1617,8 +1579,8 @@ mod tests {
 
     #[test]
     fn repeated_reconciliation_retains_records_and_invalid_snapshot_count() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut incremental = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut incremental = DynamicKernelSymbols::new();
         incremental.add_snapshot(20, X, 64, bpf, 1);
         incremental.apply_snapshots();
         incremental.unregister(40, X, 64, bpf, 2);
@@ -1633,7 +1595,7 @@ mod tests {
         incremental.add_snapshot(45, X, 64, bpf, 4);
         incremental.apply_snapshots();
 
-        let mut ordered = KernelDynamicSymbols::new();
+        let mut ordered = DynamicKernelSymbols::new();
         ordered.unregister(40, X, 64, bpf, 2);
         ordered.register(50, X, 64, bpf, 3);
         ordered.unregister(60, X, 64, bpf, 3);
@@ -1651,9 +1613,9 @@ mod tests {
 
     #[test]
     fn older_incremental_snapshot_matches_ordered_reconciliation_with_unregister() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut ordered = KernelDynamicSymbols::new();
-        let mut incremental = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut ordered = DynamicKernelSymbols::new();
+        let mut incremental = DynamicKernelSymbols::new();
         for symbols in [&mut ordered, &mut incremental] {
             symbols.unregister(40, X + 16, 32, bpf, 2);
         }
@@ -1677,8 +1639,8 @@ mod tests {
 
     #[test]
     fn unregister_at_snapshot_time_bounds_the_previous_generation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.unregister(25, X, 64, bpf, 2);
         symbols.add_snapshot(25, X, 64, bpf, 1);
         symbols.apply_snapshots();
@@ -1690,9 +1652,9 @@ mod tests {
 
     #[test]
     fn matching_snapshot_at_unregister_time_does_not_reopen_generation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for observed_register in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             if observed_register {
                 symbols.register(10, X, 64, bpf, 1);
             }
@@ -1709,8 +1671,8 @@ mod tests {
 
     #[test]
     fn snapshot_at_unregister_time_preserves_new_observed_generation() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.register(20, X, 64, bpf, 1);
@@ -1725,8 +1687,8 @@ mod tests {
 
     #[test]
     fn synthesized_snapshot_matching_tag_at_unregister_time_is_bounded() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
-        let mut symbols = KernelDynamicSymbols::new();
+        let bpf = DynamicKernelSymbolKind::Bpf;
+        let mut symbols = DynamicKernelSymbols::new();
         symbols.register(10, X, 64, bpf, 1);
         symbols.unregister(20, X, 64, bpf, 1);
         symbols.add_snapshot_with_name_certainty(20, X, 64, bpf, 2, false, true);
@@ -1739,9 +1701,9 @@ mod tests {
 
     #[test]
     fn snapshot_at_unnamed_unregister_time_is_bounded() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for observed_register in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             if observed_register {
                 symbols.register(10, X, 64, bpf, 1);
             }
@@ -1757,9 +1719,9 @@ mod tests {
 
     #[test]
     fn snapshot_identifies_preloaded_unnamed_generation_until_unregister() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for prior in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             if prior {
                 symbols.register(5, X, 64, bpf, 3);
                 symbols.unregister(10, X, 64, bpf, 3);
@@ -1779,9 +1741,9 @@ mod tests {
 
     #[test]
     fn unnamed_unregister_does_not_merge_conflicting_snapshot_evidence() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for separate_passes in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             symbols.unregister(40, X, 64, bpf, 1);
             symbols.add_snapshot(20, X, 64, bpf, 2);
             if separate_passes {
@@ -1800,9 +1762,9 @@ mod tests {
 
     #[test]
     fn unnamed_unregister_does_not_merge_overlapping_lifecycle_evidence() {
-        let bpf = KernelDynamicSymbolKind::Bpf;
+        let bpf = DynamicKernelSymbolKind::Bpf;
         for exact in [false, true] {
-            let mut symbols = KernelDynamicSymbols::new();
+            let mut symbols = DynamicKernelSymbols::new();
             symbols.register(10, X, 64, bpf, 3);
             symbols.unregister(40, X + 16, 32, bpf, 1);
             symbols.add_snapshot_with_name_certainty(20, X + 16, 32, bpf, 2, exact, false);

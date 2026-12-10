@@ -264,17 +264,17 @@ let mut exporter = exporter.borrow_mut();
 exporter.capture_and_resolve_symbols();
 ```
 
-##### Mapping Lifetimes and Kernel Dynamic Symbols (Linux)
+##### Mapping Lifetimes and Dynamic Kernel Symbols (Linux)
 
 Process mappings are time-scoped. A mapping is live from its load time until either a matching unload or the end of the trace. Samples resolve against the mappings that were live at the sample's timestamp, not against the final state of the process.
 
-This matters for kernel dynamic code such as BPF JIT programs and trampolines. Their addresses are reused as programs load and unload.
+This matters for dynamic kernel code such as BPF JIT programs and trampolines. Their addresses are reused as programs load and unload.
 
 BPF symbol resolution is always enabled for `UniversalExporter` recordings, including `record-trace`. Exporters built directly from a `PerfSession` opt in through `ExportSettingsLinuxExt::with_bpf_symbols()`; without it, no KSYMBOL descriptors are opened, no startup BPF enumeration runs, and `/proc/kallsyms` symbols tagged `[bpf]` are withheld, so BPF frames remain unknown rather than resolving to a possibly stale program. When enabled, the Linux exporter:
 
 - Opens system-wide `PERF_RECORD_KSYMBOL` descriptors before sampling starts. These record every BPF load and unload on the host, regardless of PID or CPU sampling filters. Records timestamped before coverage begins are ignored.
 - Enumerates already-loaded BPF programs at startup. This is best effort, needs sufficient privileges, and is reconciled with the KSYMBOL stream.
-- Keeps every load/unload generation in `KernelDynamicSymbols` (`helpers/exporting/kernel_dynamic.rs`). The final `/proc/kallsyms` names are used only for addresses outside every tracked generation. Such a fallback name is not time-scoped: if an unobserved program (for example, one loaded before startup whose snapshot did not finish before recording stopped) unloads and its address is reused before symbols are resolved, its earlier samples get the later program's name.
+- Keeps every load/unload generation in `DynamicKernelSymbols` (`helpers/exporting/dynamic_kernel_symbols/`). The final `/proc/kallsyms` names are used only for addresses outside every tracked generation. Such a fallback name is not time-scoped: if an unobserved program (for example, one loaded before startup whose snapshot did not finish before recording stopped) unloads and its address is reused before symbols are resolved, its earlier samples get the later program's name.
 - Attributes a generation to a process only when one of that process's sampled kernel frames falls inside it. Each such generation becomes a separate kernel mapping in that process. If the program unloaded during the trace, the mapping also gets an unload.
 
 **Mapping identity and replay.** An unload retires the inclusive address range of one mapping ID in one process, starting at its timestamp. Retiring a mapping can reveal an older overlapping mapping again.
