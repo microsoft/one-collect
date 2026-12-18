@@ -6,6 +6,7 @@ use std::mem;
 use std::fs::File;
 use std::io::{self, Result};
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 use tracing::{debug, warn};
 
 #[cfg(target_os = "linux")]
@@ -78,59 +79,58 @@ impl UserEventDesc for EventHeaderDesc {
     }
 }
 
+/// A movable registration handle. Dropping it unregisters the enable word.
 pub struct UserEvent {
     user_event_data: Rc<File>,
-    descr: String,
-    enabled: u32,
-    write_index: u32,
+    enabled: Option<Box<AtomicU32>>,
 }
 
 impl UserEvent {
-    fn new(
+    fn register(
         user_events_data: &Rc<File>,
-        descr: &dyn UserEventDesc) -> Self {
-        Self {
-            user_event_data: Rc::clone(user_events_data),
-            descr: descr.format(),
-            enabled: 0,
-            write_index: UNREGISTERED_WRITE_INDEX,
-        }
-    }
-
-    fn register(&mut self) -> Result<()> {
-        let name_args = CString::new(self.descr.as_str())?;
+        descr: &dyn UserEventDesc) -> Result<Self> {
+        let name_args = CString::new(descr.format())?;
+        // The kernel retains this address until unregistration, even if the handle moves.
+        let enabled = Box::new(AtomicU32::new(0));
         let mut reg = UserReg {
             size: mem::size_of::<UserReg>() as u32,
             enable_bit: 0,
             enable_size: 4,
             flags: 0,
-            enable_addr: &mut self.enabled as *const u32 as u64,
+            enable_addr: enabled.as_ptr() as u64,
             name_args: name_args.as_ptr() as u64,
             write_index: UNREGISTERED_WRITE_INDEX,
         };
 
         let ret = unsafe {
-            libc::ioctl(self.user_event_data.as_raw_fd(), DIAG_IOCSREG, &mut reg)
+            libc::ioctl(user_events_data.as_raw_fd(), DIAG_IOCSREG, &mut reg)
         };
 
         if ret < 0 {
-            warn!("User event registration failed: name_args={}", self.descr);
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            warn!("User event registration failed: name_args={}, error={}", name_args.to_string_lossy(), err);
+            return Err(err);
         }
 
-        self.write_index = reg.write_index;
-
-        debug!("User event registered: write_index={}", self.write_index);
-        Ok(())
+        let event = Self {
+            user_event_data: Rc::clone(user_events_data),
+            enabled: Some(enabled),
+        };
+        let write_index = reg.write_index;
+        debug!("User event registered: write_index={}", write_index);
+        Ok(event)
     }
 
     fn unregister(&mut self) -> Result<()> {
+        let Some(enabled) = self.enabled.take() else {
+            return Ok(());
+        };
         let unreg = UserUnreg {
             size: mem::size_of::<UserUnreg>() as u32,
             disable_bit: 0,
             reserved: 0,
             reserved2: 0,
-            disable_addr: &mut self.enabled as *const u32 as u64,
+            disable_addr: enabled.as_ptr() as u64,
         };
 
         let ret = unsafe {
@@ -138,11 +138,12 @@ impl UserEvent {
         };
 
         if ret < 0 {
-            warn!("User event unregistration failed");
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            // The kernel may still write to this word. Retain only its allocation.
+            mem::forget(enabled);
+            warn!("User event unregistration failed: error={}", err);
+            return Err(err);
         }
-
-        self.write_index = UNREGISTERED_WRITE_INDEX;
 
         Ok(())
     }
@@ -150,10 +151,7 @@ impl UserEvent {
 
 impl Drop for UserEvent {
     fn drop(&mut self) {
-        if self.write_index != UNREGISTERED_WRITE_INDEX {
-            let _ = self.unregister();
-            self.write_index = UNREGISTERED_WRITE_INDEX;
-        }
+        let _ = self.unregister();
     }
 }
 
@@ -168,13 +166,11 @@ impl UserEventsFactory {
         }
     }
 
+    /// Registers an event and returns a handle that can be moved or stored by value.
     pub fn create(
         &self,
-        event_desc: &dyn UserEventDesc) -> Result<Box<UserEvent>> {
-        let mut event = Box::new(UserEvent::new(&self.user_events_data, event_desc));
-        event.register()?;
-
-        Ok(event)
+        event_desc: &dyn UserEventDesc) -> Result<UserEvent> {
+        UserEvent::register(&self.user_events_data, event_desc)
     }
 }
 
@@ -351,6 +347,20 @@ mod tests {
     }
 
     #[test]
+    fn enable_address_survives_handle_move() {
+        let enabled = Box::new(AtomicU32::new(0));
+        let registered_addr = enabled.as_ptr();
+        let event = Box::new(UserEvent {
+            user_event_data: Rc::new(File::open("/dev/null").unwrap()),
+            enabled: Some(enabled),
+        });
+
+        let mut moved = *event;
+        let word = moved.enabled.take().unwrap();
+        assert_eq!(registered_addr, word.as_ptr());
+    }
+
+    #[test]
     #[ignore]
     fn user_events_reg_unreg() {
         println!("NOTE: Requires sudo/SYS_CAP_ADMIN/tracefs access.");
@@ -388,7 +398,9 @@ mod tests {
         assert!(tracefs.find_event("user_events", "test_user_event2").is_ok());
         assert!(tracefs.find_event("user_events", "test_user_event3").is_ok());
 
-        drop(event1);
+        let mut moved = event1;
+        moved.unregister().unwrap();
+        drop(moved);
         drop(event2);
         drop(event3);
 
@@ -407,7 +419,7 @@ mod tests {
         println!("NOTE: Requires sudo/SYS_CAP_ADMIN/tracefs access.");
         let tracefs = TraceFS::open().unwrap();
         let factory = tracefs.user_events_factory().unwrap();
-        let mut events: Vec<Box<UserEvent>> = vec![];
+        let mut events: Vec<UserEvent> = vec![];
         /*
          * In theory you can have up to 2^16 events on the system.
          * However, we only need to test a reasonable amount.
