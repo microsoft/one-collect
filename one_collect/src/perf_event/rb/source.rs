@@ -1086,10 +1086,22 @@ impl RingBufDataSource {
             let reader = &mut self.readers[i];
             let cursor = &mut self.cursors[i];
 
-            if let Some((time, _rb)) = Self::read_time(
-                reader,
-                cursor,
-                &self.ring_bufs) {
+            let candidate = loop {
+                let start = cursor.start();
+                if let Some((time, _)) = Self::read_time(reader, cursor, &self.ring_bufs) {
+                    break Some(time);
+                }
+                if cursor.start() == start {
+                    break None;
+                }
+
+                /* Only the selected CPU commits its tail at end_reading.
+                 * Commit skipped records here and retry so the next valid
+                 * timestamp participates in this merge. */
+                reader.end_reading(cursor);
+            };
+
+            if let Some(time) = candidate {
                 match oldest_time {
                     Some(prev_time) => {
                         if time < prev_time {
@@ -1689,58 +1701,59 @@ mod tests {
         assert_eq!(base, source.ring_bufs.len());
     }
 
-    #[test]
-    fn read_time_skips_unknown_ring_buffer_id() {
-        const TEST_RECORD_TYPE: u32 = 1024;
-
-        let mut ring_buf = InProcessRingBuf::new(1);
-        let mut writer = ring_buf.writer();
-        let reader = ring_buf.create_reader();
-        let mut cursor = CpuRingCursor::default();
-
+    fn write_test_record(writer: &mut InProcessRingBufWriter, time: u64, id: u64) {
         let mut record = Vec::new();
-        let mut payload = Vec::new();
-
-        let unknown_time = 10u64;
-        let unknown_id = 99u64;
-        payload.extend_from_slice(&unknown_time.to_ne_bytes());
-        payload.extend_from_slice(&unknown_id.to_ne_bytes());
-        abi::Header::write(TEST_RECORD_TYPE, 0, &payload, &mut record);
+        let mut payload = time.to_ne_bytes().to_vec();
+        payload.extend_from_slice(&id.to_ne_bytes());
+        abi::Header::write(1024, 0, &payload, &mut record);
         writer.write(&record);
+    }
 
-        record.clear();
-        payload.clear();
+    #[test]
+    fn unknown_ids_do_not_hide_earlier_records_during_cpu_selection() {
+        let mut rings = [InProcessRingBuf::new(1), InProcessRingBuf::new(1)];
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        let attrs = std::rc::Rc::new(RingBufBuilder::common_attributes());
+        for (cpu, ring) in rings.iter_mut().enumerate() {
+            source.readers.push(ring.create_reader());
+            source.cursors.push(CpuRingCursor::default());
+            source.ring_bufs.insert(cpu as u64 + 1, CpuRingBuf::new(cpu as u32, attrs.clone()));
+        }
 
-        let known_time = 20u64;
-        let known_id = 7u64;
-        payload.extend_from_slice(&known_time.to_ne_bytes());
-        payload.extend_from_slice(&known_id.to_ne_bytes());
-        abi::Header::write(TEST_RECORD_TYPE, 0, &payload, &mut record);
-        writer.write(&record);
+        let mut writer = rings[0].writer();
+        write_test_record(&mut writer, 10, 99);
+        write_test_record(&mut writer, 15, 99);
+        write_test_record(&mut writer, 20, 1);
+        write_test_record(&mut rings[1].writer(), 30, 2);
 
-        reader.begin_reading(&mut cursor);
+        let mut cpus = Vec::new();
+        for _ in 0..3 {
+            source.begin_reading();
+            while let Some(data) = source.read(Duration::ZERO) {
+                cpus.push(data.ancillary.cpu());
+            }
+            source.end_reading();
+        }
+        assert_eq!(cpus, [0, 1]);
+    }
 
-        let mut ring_bufs = std::collections::HashMap::new();
-        let common_attrs = std::rc::Rc::new(RingBufBuilder::common_attributes());
-        ring_bufs.insert(known_id, CpuRingBuf::new(0, common_attrs));
+    #[test]
+    fn unknown_id_only_ring_commits_skipped_tail() {
+        let mut ring = InProcessRingBuf::new(1);
+        let mut source = RingBufDataSource::new(
+            1, None, None, None, None, None, None, None, None, None);
+        source.readers.push(ring.create_reader());
+        source.cursors.push(CpuRingCursor::default());
+        write_test_record(&mut ring.writer(), 10, 99);
 
-        /* First call: encounters the unknown id, advances past just that one
-         * record and returns None so the caller can retry. */
-        let first = RingBufDataSource::read_time(
-            &reader,
-            &mut cursor,
-            &ring_bufs);
-        assert!(first.is_none());
-        assert_eq!(24, cursor.start());
+        source.begin_reading();
+        assert!(source.read(Duration::ZERO).is_none());
+        source.end_reading();
 
-        /* Second call: now positioned on the known record, returns its time. */
-        let (time, _buf) = RingBufDataSource::read_time(
-            &reader,
-            &mut cursor,
-            &ring_bufs).unwrap();
-
-        assert_eq!(known_time, time);
-        assert_eq!(24, cursor.start());
+        let mut cursor = CpuRingCursor::default();
+        source.readers[0].begin_reading(&mut cursor);
+        assert!(!cursor.more());
     }
 
     #[test]
