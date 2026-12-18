@@ -125,14 +125,14 @@ impl TraceFS {
                         let mut name_part = parts.1.trim();
 
                         /* Types can start with special markers */
-                        if type_part.starts_with("__rel_loc ") {
+                        if let Some(ty) = type_part.strip_prefix("__rel_loc ") {
                             /* Relative dynamic data size */
                             floc = LocationType::DynRelative;
-                            type_part = type_part.split_at(10).1;
-                        } else if type_part.starts_with("__dyn_loc ") {
+                            type_part = ty;
+                        } else if let Some(ty) = type_part.strip_prefix("__data_loc ") {
                             /* Absolute dynamic data size */
                             floc = LocationType::DynAbsolute;
-                            type_part = type_part.split_at(10).1;
+                            type_part = ty;
                         }
 
                         /*
@@ -535,7 +535,7 @@ mod tests {
         write!(buffer, "\tfield:unsigned char a;\toffset:0;\tsize:1;\tsigned:0;\n").unwrap();
         write!(buffer, "\tfield:unsigned char b;\toffset:1;\tsize:1;\tsigned:0;\n").unwrap();
         write!(buffer, "\tfield:unsigned char c;\toffset:2;\tsize:1;\tsigned:0;\n").unwrap();
-        write!(buffer, "\tfield:__dyn_loc char dyn_c[];\toffset:3;\tsize:4;\tsigned:0;\n").unwrap();
+        write!(buffer, "\tfield:__data_loc char[] dyn_c;\toffset:3;\tsize:4;\tsigned:0;\n").unwrap();
         write!(buffer, "\tfield:__rel_loc char rel_c[];\toffset:7;\tsize:4;\tsigned:0;\n").unwrap();
         buffer.flush().unwrap();
         drop(buffer);
@@ -574,7 +574,7 @@ mod tests {
 
         let dyn_c: usize = format.get_field_ref("dyn_c").unwrap().into();
         assert_eq!("dyn_c", fields[dyn_c].name);
-        assert_eq!("char", fields[dyn_c].type_name);
+        assert_eq!("char[]", fields[dyn_c].type_name);
         assert_eq!(LocationType::DynAbsolute, fields[dyn_c].location);
         assert_eq!(3, fields[dyn_c].offset);
         assert_eq!(4, fields[dyn_c].size);
