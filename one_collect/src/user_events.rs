@@ -6,6 +6,7 @@ use std::mem;
 use std::fs::File;
 use std::io::{self, Result};
 use std::rc::Rc;
+use std::sync::atomic::AtomicU32;
 use tracing::{debug, warn};
 
 #[cfg(target_os = "linux")]
@@ -81,7 +82,8 @@ impl UserEventDesc for EventHeaderDesc {
 pub struct UserEvent {
     user_event_data: Rc<File>,
     descr: String,
-    enabled: u32,
+    // The kernel updates this address even if the caller moves UserEvent out of its box.
+    enabled: Rc<AtomicU32>,
     write_index: u32,
 }
 
@@ -92,9 +94,13 @@ impl UserEvent {
         Self {
             user_event_data: Rc::clone(user_events_data),
             descr: descr.format(),
-            enabled: 0,
+            enabled: Rc::new(AtomicU32::new(0)),
             write_index: UNREGISTERED_WRITE_INDEX,
         }
+    }
+
+    fn enable_addr(&self) -> u64 {
+        self.enabled.as_ptr() as u64
     }
 
     fn register(&mut self) -> Result<()> {
@@ -104,7 +110,7 @@ impl UserEvent {
             enable_bit: 0,
             enable_size: 4,
             flags: 0,
-            enable_addr: &mut self.enabled as *const u32 as u64,
+            enable_addr: self.enable_addr(),
             name_args: name_args.as_ptr() as u64,
             write_index: UNREGISTERED_WRITE_INDEX,
         };
@@ -130,7 +136,7 @@ impl UserEvent {
             disable_bit: 0,
             reserved: 0,
             reserved2: 0,
-            disable_addr: &mut self.enabled as *const u32 as u64,
+            disable_addr: self.enable_addr(),
         };
 
         let ret = unsafe {
@@ -150,9 +156,9 @@ impl UserEvent {
 
 impl Drop for UserEvent {
     fn drop(&mut self) {
-        if self.write_index != UNREGISTERED_WRITE_INDEX {
-            let _ = self.unregister();
-            self.write_index = UNREGISTERED_WRITE_INDEX;
+        if self.write_index != UNREGISTERED_WRITE_INDEX && self.unregister().is_err() {
+            // The kernel may still write to this word. Retain only its allocation.
+            mem::forget(Rc::clone(&self.enabled));
         }
     }
 }
@@ -351,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn enable_address_survives_move_out_of_box() {
+        let file = Rc::new(File::open("/dev/null").unwrap());
+        let desc = RawEventDesc::new("test_event", "u32 num");
+        let event = Box::new(UserEvent::new(&file, &desc));
+        let registered_addr = event.enable_addr();
+
+        let moved = *event;
+        assert_eq!(registered_addr, moved.enable_addr());
+    }
+
+    #[test]
     #[ignore]
     fn user_events_reg_unreg() {
         println!("NOTE: Requires sudo/SYS_CAP_ADMIN/tracefs access.");
@@ -388,7 +405,9 @@ mod tests {
         assert!(tracefs.find_event("user_events", "test_user_event2").is_ok());
         assert!(tracefs.find_event("user_events", "test_user_event3").is_ok());
 
-        drop(event1);
+        let mut moved = *event1;
+        moved.unregister().unwrap();
+        drop(moved);
         drop(event2);
         drop(event3);
 
